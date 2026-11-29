@@ -132,6 +132,14 @@
     flex-shrink: 0;
   }
 
+  .rail-btn .unsaved-dot {
+    position: absolute; top: 5px; right: 5px;
+    width: 8px; height: 8px; border-radius: 50%;
+    background: #ef4444; box-shadow: 0 0 0 2px var(--bg-panel);
+    display: none; pointer-events: none;
+  }
+  .rail-btn.has-unsaved .unsaved-dot { display: block; }
+
   .rail-btn svg {
     width: 18px;
     height: 18px;
@@ -562,6 +570,7 @@
     padding: 0 5px;
     width: auto;
   }
+  .loop-slot-btn.locked { opacity: 0.4; cursor: not-allowed; }
   .loop-slot-btn.gap-slot.active {
     border-color: var(--accent);
     background: var(--accent);
@@ -1034,6 +1043,27 @@
   }
 
   .toast.show { opacity: 1; transform: translateX(-50%) translateY(0); }
+
+  /* Modal dialog: unsaved-changes confirmation & rejected-import notice */
+  .app-modal-mask {
+    position: fixed; inset: 0; z-index: 200;
+    display: none; align-items: center; justify-content: center;
+    background: rgba(2, 6, 23, 0.55);
+  }
+  .app-modal-mask.visible { display: flex; }
+  .app-modal {
+    width: min(440px, calc(100vw - 32px));
+    max-height: calc(100vh - 48px); overflow: auto;
+    background: var(--bg-panel-solid); color: var(--text-main);
+    border: 1px solid var(--border-strong); border-radius: 12px;
+    box-shadow: var(--shadow); padding: 18px 18px 14px;
+  }
+  .app-modal h3 { margin: 0 0 8px; font-size: 15px; font-weight: 600; }
+  .app-modal h3.danger { color: var(--danger); }
+  .app-modal p { margin: 0 0 10px; font-size: 13px; line-height: 1.55; color: var(--text-muted); }
+  .app-modal ul { margin: 0 0 12px; padding-left: 18px; font-size: 12px; line-height: 1.6; color: var(--text-main); }
+  .app-modal ul li { word-break: break-all; }
+  .app-modal-actions { display: flex; justify-content: flex-end; gap: 8px; flex-wrap: wrap; }
 </style>
 </head>
 <body>
@@ -1080,6 +1110,7 @@
     <div class="flyout-wrap" id="fileDropdownWrap">
       <button class="rail-btn" id="btnFileMenu" title="文件：新建 / 演示 / 导入 / 导出">
         <svg viewBox="0 0 24 24"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>
+        <i class="unsaved-dot" aria-hidden="true"></i>
       </button>
       <div class="flyout-menu align-bottom" id="fileDropdown">
         <button class="drop-item" id="btnClearAll">新建空白</button>
@@ -1167,6 +1198,14 @@
 
       <div class="alert-stack" id="alertStack" role="alert"></div>
       <div class="toast" id="toast"></div>
+      <div class="app-modal-mask" id="appModalMask" role="dialog" aria-modal="true" aria-labelledby="appModalTitle">
+        <div class="app-modal">
+          <h3 id="appModalTitle"></h3>
+          <p id="appModalMsg"></p>
+          <ul id="appModalList"></ul>
+          <div class="app-modal-actions" id="appModalActions"></div>
+        </div>
+      </div>
     </div>
 
     <!-- Right Sidebar -->
@@ -1228,6 +1267,83 @@
   const PLATFORM_WIDTH = 20;
   const TRACK_OFFSET = 20;
   const FILLET_DIST = 18;
+  // A route step whose node was deleted. Node ids are renumbered N1..Nk after every graph edit, so a
+  // stale id like 'N5' would silently start naming a DIFFERENT node; it is replaced by this marker
+  // (never a valid node id, survives export/import, shown as "已删除" / a gap in the route editor).
+  const DELETED_NODE_REF = '__DELETED__';
+  // A break the user left open in the route editor (red dashed in the draft). Saved as-is: saving never
+  // auto-completes a route; the route is simply 停运 until the break is drawn closed.
+  const ROUTE_BREAK_REF = '__BREAK__';
+  const isRouteMarker = id => id === DELETED_NODE_REF || id === ROUTE_BREAK_REF;
+  // Characters never allowed in user-entered names (line / route / station): they would break the HTML the
+  // names are rendered into. Inputs strip them as you type; imports containing them are refused.
+  const FORBIDDEN_NAME_CHARS_RE = /[<>"&]/g;
+  const hasForbiddenNameChars = s => typeof s === 'string' && /[<>"&]/.test(s);
+  const stripForbiddenNameChars = s => String(s ?? '').replace(FORBIDDEN_NAME_CHARS_RE, '');
+  const NAME_CHARS_HINT = '名称中不能输入 < > " & 这些字符';
+
+  // Rewrite a route's node sequence through mapFn(oldId) -> newId | null (null = node gone).
+  // Gone / unknown ids become DELETED_NODE_REF; consecutive markers (incl. cyclic wrap) collapse to one.
+  function remapRouteNodeRefs(ids, mapFn) {
+    const out = [];
+    for (const nid of ids) {
+      out.push(isRouteMarker(nid) ? nid : (mapFn(nid) || DELETED_NODE_REF));
+    }
+    return collapseRouteMarkers(out);
+  }
+
+  // Consecutive markers (incl. the cyclic wrap) collapse to one; DELETED_NODE_REF wins over a plain break
+  // because its stop reason is more specific. A route consisting only of a marker becomes empty.
+  function collapseRouteMarkers(ids) {
+    const out = [];
+    for (const nid of ids) {
+      if (isRouteMarker(nid) && out.length > 0 && isRouteMarker(out[out.length - 1])) {
+        if (nid === DELETED_NODE_REF) out[out.length - 1] = DELETED_NODE_REF;
+        continue;
+      }
+      out.push(nid);
+    }
+    if (out.length > 1 && isRouteMarker(out[0]) && isRouteMarker(out[out.length - 1])) {
+      if (out[out.length - 1] === DELETED_NODE_REF) out[0] = DELETED_NODE_REF;
+      out.pop();
+    }
+    if (out.length === 1 && isRouteMarker(out[0])) out.pop();
+    return out;
+  }
+
+  // No isolated points, ever: a real node whose incoming AND outgoing steps are both unconnected
+  // (marker, missing node or no direct track) is replaced by a break marker — never removed outright,
+  // so its two neighbours are not silently joined.
+  function stripRouteOrphans(ids, graph) {
+    let out = [...ids];
+    const stepOk = (a, b) => !isRouteMarker(a) && !isRouteMarker(b) && a !== b && !!graph.getNode(a) && !!graph.getNode(b) && !!graph.getEdgeBetween(a, b);
+    for (let guard = 0; guard < 100000; guard++) {
+      const n = out.length;
+      let hit = -1;
+      for (let i = 0; i < n; i++) {
+        if (isRouteMarker(out[i])) continue;
+        const prev = out[(i - 1 + n) % n], next = out[(i + 1) % n];
+        if (!stepOk(prev, out[i]) && !stepOk(out[i], next)) { hit = i; break; }
+      }
+      if (hit < 0) break;
+      out[hit] = ROUTE_BREAK_REF;
+      out = collapseRouteMarkers(out);
+    }
+    return out;
+  }
+
+  // Rewrite directed skip-stop keys "A->B" through mapFn; a key whose endpoint is gone is dropped
+  // (it can never match a route step again and must not alias a renumbered node pair).
+  function remapSkipStopKeys(keys, mapFn) {
+    const out = new Set();
+    for (const k of (keys || [])) {
+      const parts = String(k).split('->');
+      if (parts.length !== 2) continue;
+      const a = mapFn(parts[0]), b = mapFn(parts[1]);
+      if (a && b) out.add(a + '->' + b);
+    }
+    return out;
+  }
   const PALETTE_COLORS = [
     '#0ea5e9', '#f97316', '#10b981', '#8b5cf6',
     '#f43f5e', '#eab308', '#ec4899', '#14b8a6'
@@ -1412,9 +1528,11 @@
       this.nextNodeId = 1;
       this.nextEdgeId = 1;
       this.nextCrossingId = 1;
+      this._frameAdj = null; // per-frame nodeId -> edges[] index; built in render(), cleared after
     }
 
     clear() {
+      this._frameAdj = null;
       this.nodes.clear();
       this.edges.clear();
       this.crossings.clear();
@@ -1905,6 +2023,7 @@
     }
 
     addNode(x, y, meta = {}) {
+      this._frameAdj = null; // topology changed — never serve a stale index
       const gx = snapToGrid(x);
       const gy = snapToGrid(y);
       if (!meta.forceNew) {
@@ -1958,6 +2077,7 @@
     }
 
     addEdge(fromId, toId, meta = {}) {
+      this._frameAdj = null;
       if (fromId === toId) return null;
       const existing = this.getEdgeBetween(fromId, toId);
       if (existing) {
@@ -2001,6 +2121,7 @@
     }
 
     removeNode(nodeId) {
+      this._frameAdj = null;
       if (!this.nodes.has(nodeId)) return;
       for (const e of this.getIncidentEdges(nodeId)) {
         this.edges.delete(e.id);
@@ -2009,6 +2130,7 @@
     }
 
     removeEdge(edgeId) {
+      this._frameAdj = null;
       const e = this.edges.get(edgeId);
       if (!e) return;
       this.pruneCrossingsForEdge(edgeId);
@@ -2019,6 +2141,14 @@
     }
 
     getIncidentEdges(nodeId) {
+      // PERF: per-frame adjacency index (built at render() start, cleared at end). Insertion
+      // order matches a linear scan, so fillet/classify results are byte-identical. Outside a
+      // render pass the index is null and this falls back to the live linear scan.
+      const adj = this._frameAdj;
+      if (adj) {
+        const list = adj.get(nodeId);
+        return list || [];
+      }
       const list = [];
       for (const e of this.edges.values()) {
         if (e.from === nodeId || e.to === nodeId) list.push(e);
@@ -3147,7 +3277,7 @@
   class MetroLine {
     constructor(id, name, color, opts = {}) {
       this.id = id;
-      this.name = name;
+      this.name = stripForbiddenNameChars(name);
       this.color = color;
       this.visible = true;
       this.speedKmh = typeof opts.speedKmh === 'number' ? opts.speedKmh : 80;
@@ -3157,10 +3287,33 @@
   }
 
   class Route {
+    // Human-readable reason for a DELETED_NODE_REF at nodeIds[idx]: names the nearest surviving
+    // neighbours on both sides, e.g. "N3 与 N7 之间的途经节点已被删除".
+    describeDeletedRef(graph, idx) {
+      const m = this.nodeIds.length;
+      let prev = null, next = null;
+      for (let k = 1; k < m && !prev; k++) {
+        const id = this.nodeIds[(idx - k + m) % m];
+        if (!isRouteMarker(id) && graph.getNode(id)) prev = id;
+      }
+      for (let k = 1; k < m && !next; k++) {
+        const id = this.nodeIds[(idx + k) % m];
+        if (!isRouteMarker(id) && graph.getNode(id)) next = id;
+      }
+      if (this.nodeIds[idx] === ROUTE_BREAK_REF) {
+        if (prev && next && prev !== next) return `${prev} 与 ${next} 之间未连接（编辑时断开）`;
+        if (prev || next) return `${prev || next} 处未连接（编辑时断开）`;
+        return '交路未连接（编辑时断开）';
+      }
+      if (prev && next && prev !== next) return `${prev} 与 ${next} 之间的途经节点已被删除`;
+      if (prev || next) return `与 ${prev || next} 相邻的途经节点已被删除`;
+      return '途经节点已被删除';
+    }
+
     constructor(id, lineId, name, color, nodeIds, turnbackIndices = [], skipStopKeys = []) {
       this.id = id;
       this.lineId = lineId;
-      this.name = name;
+      this.name = stripForbiddenNameChars(name);
       this.color = color;
       this.nodeIds = [...nodeIds];
       this.turnbackIndices = new Set(turnbackIndices);
@@ -3189,6 +3342,10 @@
       this.runnable = true;
       this.edgeIds.clear();
       this.totalLength = 0;
+      // Turnback indices are derived purely from geometry below. Reset them HERE, before any early
+      // "broken" return: otherwise indices from the previous (longer) node list survive, point past
+      // the end of the new list, and the exported save is then rejected by the importer.
+      this.turnbackIndices = new Set();
 
       const m = this.nodeIds.length;
       if (m < 2) {
@@ -3202,6 +3359,11 @@
       for (let i = 0; i < m; i++) {
         const aId = this.nodeIds[i];
         const bId = this.nodeIds[(i + 1) % m];
+        if (isRouteMarker(aId) || isRouteMarker(bId)) {
+          this.runnable = false;
+          this.brokenReason = this.describeDeletedRef(graph, isRouteMarker(aId) ? i : (i + 1) % m);
+          return false;
+        }
         if (!graph.getNode(aId)) {
           this.runnable = false;
           this.brokenReason = `节点 ${aId} 已不存在`;
@@ -3243,8 +3405,7 @@
         };
       }
 
-      // Automatically derive turnback points strictly from physical track geometry (no manual toggling needed)
-      this.turnbackIndices = new Set();
+      // Automatically derive turnback points strictly from physical track geometry (the set itself is reset at the top of buildGeometry)
       const vertexFillet = new Array(m).fill(0);
       for (let i = 0; i < m; i++) {
         const eIn = stepEdges[(i - 1 + m) % m];
@@ -3492,87 +3653,14 @@
       if (opts.headwaySec) route.headwaySec = opts.headwaySec;
       if (opts.trainCount) route.trainCount = opts.trainCount;
       if (opts.customTrainLength) route.customTrainLength = Number(opts.customTrainLength);
-      if (!route.buildGeometry(this.graph)) return null;
+      // allowBroken: a user-drawn route that cannot run is still created, as a suspended (停运) route
+      if (!route.buildGeometry(this.graph) && !opts.allowBroken) return null;
       this.routes.set(id, route);
       return route;
     }
 
     removeRoute(routeId) {
       this.routes.delete(routeId);
-    }
-
-    insertNodeBetween(routeId, afterIndex, targetNodeId) {
-      const route = this.routes.get(routeId);
-      if (!route || route.nodeIds.length < 2) return { ok: false, reason: '交路无效' };
-      const m = route.nodeIds.length;
-      const aId = route.nodeIds[afterIndex];
-      const bId = route.nodeIds[(afterIndex + 1) % m];
-      if (targetNodeId === aId || targetNodeId === bId) {
-        return { ok: false, reason: '不能重复插入相邻的起止节点' };
-      }
-      const prevOfA = m >= 2 ? route.nodeIds[(afterIndex - 1 + m) % m] : null;
-      const p1 = this.graph.findRailPath(aId, targetNodeId, prevOfA);
-      const prevOfTarget = p1 && p1.length >= 2 ? p1[p1.length - 2] : aId;
-      const p2 = this.graph.findRailPath(targetNodeId, bId, prevOfTarget);
-      if (!p1 || !p2) {
-        return { ok: false, reason: `节点 ${targetNodeId} 无法同时连通 ${aId} 与 ${bId}` };
-      }
-      const bridge = [...p1.slice(1), ...p2.slice(1, -1)];
-      if (bridge.length === 0) return { ok: false, reason: '无需插入' };
-
-      route.nodeIds = [
-        ...route.nodeIds.slice(0, afterIndex + 1),
-        ...bridge,
-        ...route.nodeIds.slice(afterIndex + 1)
-      ];
-      if (!route.buildGeometry(this.graph)) return { ok: false, reason: '插入后路径几何重建失败' };
-      return { ok: true };
-    }
-
-    removeNodeFromRoute(routeId, nodeIndex) {
-      const route = this.routes.get(routeId);
-      if (!route || route.nodeIds.length <= 2) return { ok: false, reason: '闭环交路至少需要保留 2 个节点' };
-      const m = route.nodeIds.length;
-      const prevIdx = (nodeIndex - 1 + m) % m;
-      const nextIdx = (nodeIndex + 1) % m;
-      const prevId = route.nodeIds[prevIdx];
-      const nextId = route.nodeIds[nextIdx];
-
-      const oldTbNodeIds = new Set();
-      for (const idx of route.turnbackIndices) {
-        if (idx !== nodeIndex) oldTbNodeIds.add(route.nodeIds[idx]);
-      }
-
-      let bridge = [];
-      if (prevId !== nextId && !this.graph.getEdgeBetween(prevId, nextId)) {
-        const prevPrevId = m >= 3 ? route.nodeIds[(prevIdx - 1 + m) % m] : null;
-        const sp = this.graph.findRailPath(prevId, nextId, prevPrevId);
-        if (!sp) return { ok: false, reason: '移除该节点后前后节点无法连通' };
-        bridge = sp.slice(1, -1);
-      }
-
-      const raw = [
-        ...route.nodeIds.slice(0, nodeIndex),
-        ...bridge,
-        ...route.nodeIds.slice(nodeIndex + 1)
-      ];
-      const cleaned = [];
-      for (let i = 0; i < raw.length; i++) {
-        if (cleaned.length === 0 || cleaned[cleaned.length - 1] !== raw[i]) cleaned.push(raw[i]);
-      }
-      if (cleaned.length > 1 && cleaned[0] === cleaned[cleaned.length - 1]) cleaned.pop();
-      if (cleaned.length < 2) return { ok: false, reason: '移除后节点数不足' };
-
-      const newTb = new Set();
-      for (let i = 0; i < cleaned.length; i++) {
-        const prev = cleaned[(i - 1 + cleaned.length) % cleaned.length];
-        const next = cleaned[(i + 1) % cleaned.length];
-        if (oldTbNodeIds.has(cleaned[i]) || prev === next) newTb.add(i);
-      }
-      route.nodeIds = cleaned;
-      route.turnbackIndices = newTb;
-      if (!route.buildGeometry(this.graph)) return { ok: false, reason: '移除后交路不连通' };
-      return { ok: true };
     }
 
     handleEdgeSplit(oldFromId, oldToId, newMidId) {
@@ -3675,15 +3763,18 @@
       const L = route.totalLength;
       if (L < 10) return 0;
 
-      const sameLineTrains = [];
+      // Consider ALL trains (any line): routes from different lines may share
+      // physical track (跨线共轨), so spawn spacing must be checked against
+      // every train's body — not just trains of the same lineId.
+      const otherTrains = [];
       for (const t of this.trains.values()) {
         const tr = this.routeManager.routes.get(t.routeId);
-        if (tr && tr.lineId === route.lineId) {
-          sameLineTrains.push({ train: t, route: tr });
+        if (tr) {
+          otherTrains.push({ train: t, route: tr });
         }
       }
 
-      if (sameLineTrains.length === 0) {
+      if (otherTrains.length === 0) {
         return route.wrapS(route.trainLength * 1.45);
       }
 
@@ -3698,7 +3789,7 @@
         if (!candHead) continue;
 
         let minD = Infinity;
-        for (const item of sameLineTrains) {
+        for (const item of otherTrains) {
           const other = item.train;
           let d;
           if (other.routeId === route.id) {
@@ -3706,7 +3797,7 @@
             const db = this.forwardDist(other.headS, candS, L);
             d = Math.min(df, db);
           } else {
-            // Different route under the same line: use shortest physical distance to the other train's body
+            // Different route (possibly another line sharing this track): use shortest physical distance to the other train's body
             d = Infinity;
             const pts = other.bodyPoints && other.bodyPoints.length > 0
               ? other.bodyPoints
@@ -3742,11 +3833,86 @@
       if (enforceSpacing && minDist < route.trainLength + 12) {
         return null;
       }
+      return this._spawnTrainAt(route, startS);
+    }
+
+    _spawnTrainAt(route, startS, refresh = true) {
       const id = 'T' + (this.nextTrainId++);
       const train = new Train(id, route, startS);
       this.trains.set(id, train);
-      this.refreshLocks();
+      if (refresh) this.refreshLocks();
       return train;
+    }
+
+    // Fill every runnable route to EXACTLY its trainCount (the count is always honoured).
+    //  Phase 1: each runnable route that has no train gets its first one (route order).
+    //  Phase 2: lazy greedy (CELF): repeatedly place ONE train at the globally most spacious spot
+    //           (max over routes of findBestSpawnS().minDist), so routes sharing track split the free
+    //           space fairly. Runs while the best spot still satisfies the "+" button spacing rule
+    //           (trainLength + 12); a route below that threshold moves to phase 3.
+    //  Phase 3: overflow — trains that cannot be placed without overlap are still placed (count must
+    //           be correct): each goes into the middle of the largest along-route gap between this
+    //           route's trains. Overlapping trains are simply held by the moving-block logic until
+    //           the spacing sorts itself out. O(n) per train, no findBestSpawnS → no freeze on huge counts.
+    //  `counts`: routeId -> trains already on that route (preserve path); empty Map for a full reset.
+    //  Caller runs refreshLocks() afterwards.
+    fillTrainsGreedy(counts = new Map()) {
+      const pending = [];
+      for (const route of this.routeManager.routes.values()) {
+        if (route.totalLength < 10 || !route.runnable) continue;
+        const target = Math.max(1, Math.floor(route.trainCount || 1));
+        const have = counts.get(route.id) || 0;
+        if (have < target) pending.push({ route, need: target - have, have, bound: Infinity, fresh: false, s: 0 });
+      }
+      for (const p of pending) {
+        if (p.have > 0) continue;
+        if (this.addTrainToRoute(p.route)) { p.have++; p.need--; }
+      }
+      let active = pending.filter(p => p.need > 0);
+      const overflow = [];
+      let guard = 0;
+      while (active.length && guard++ < 100000) {
+        let bi = 0;
+        for (let i = 1; i < active.length; i++) if (active[i].bound > active[bi].bound) bi = i;
+        const p = active[bi];
+        if (!p.fresh) {
+          const res = this.findBestSpawnS(p.route);
+          const md = typeof res === 'number' ? Infinity : res.minDist;
+          p.s = typeof res === 'number' ? res : res.s;
+          p.fresh = true;
+          if (!(md >= p.route.trainLength + 12)) { active.splice(bi, 1); overflow.push(p); continue; }
+          p.bound = md;
+          continue; // re-select: another route's (stale, upper-bound) value may still be larger
+        }
+        this._spawnTrainAt(p.route, p.s);
+        p.have++; p.need--;
+        for (const q of active) q.fresh = false; // new train shrinks everyone's free space
+        if (p.need <= 0) active.splice(bi, 1);
+      }
+      for (const p of active) overflow.push(p); // only if the guard tripped
+      for (const p of overflow) {
+        if (p.need <= 0) continue;
+        const L = p.route.totalLength;
+        const heads = [];
+        for (const t of this.trains.values()) if (t.routeId === p.route.id) heads.push(p.route.wrapS(t.headS));
+        heads.sort((a, b) => a - b);
+        const gaps = []; // [start, length] along the route, cyclic
+        if (heads.length === 0) gaps.push([0, L]);
+        for (let k = 0; k < heads.length; k++) {
+          const next = k + 1 < heads.length ? heads[k + 1] : heads[0] + L;
+          gaps.push([heads[k], next - heads[k]]);
+        }
+        while (p.need > 0) {
+          let gi = 0;
+          for (let k = 1; k < gaps.length; k++) if (gaps[k][1] > gaps[gi][1]) gi = k;
+          const [g0, gl] = gaps[gi];
+          const half = gl / 2;
+          this._spawnTrainAt(p.route, p.route.wrapS(g0 + half), false);
+          gaps[gi] = [g0, half];
+          gaps.push([g0 + half, half]);
+          p.have++; p.need--;
+        }
+      }
     }
 
     removeTrainFromRoute(route) {
@@ -3765,13 +3931,7 @@
     syncTrainsWithRoutes(resetAll = false) {
       if (resetAll) {
         this.clear();
-        for (const route of this.routeManager.routes.values()) {
-          if (route.totalLength < 10 || !route.runnable) continue;
-          const count = Math.max(1, Math.floor(route.trainCount || 1));
-          for (let i = 0; i < count; i++) {
-            this.addTrainToRoute(route);
-          }
-        }
+        this.fillTrainsGreedy(new Map());
         this.refreshLocks();
         return;
       }
@@ -3791,6 +3951,7 @@
       }
       this.refreshLocks();
 
+      const counts = new Map();
       for (const route of this.routeManager.routes.values()) {
         if (route.totalLength < 10 || !route.runnable) continue;
         const target = Math.max(1, Math.floor(route.trainCount || 1));
@@ -3799,12 +3960,9 @@
           const dropId = existing.pop();
           this.trains.delete(dropId);
         }
-        while (existing.length < target) {
-          const added = this.addTrainToRoute(route);
-          if (!added) break;
-          existing.push(added.id);
-        }
+        counts.set(route.id, existing.length);
       }
+      this.fillTrainsGreedy(counts);
       this.refreshLocks();
     }
 
@@ -4442,7 +4600,6 @@
       this.activeLineIdForDraft = null;
       this.inspectedRouteId = null;
       this.routeDraft = null;
-      this.markTurnbackMode = false;
       this.newLineColor = PALETTE_COLORS[0];
 
       // Snap-to-existing-track state
@@ -4451,7 +4608,6 @@
 
       // Selection, Drag, Focus-Node & Route-Loop Insert state
       this.selectedEntity = null;
-      this.pendingRouteInsert = null;
       this.focusedNodeId = null;
 
       // Operational Diagnostics
@@ -4476,6 +4632,7 @@
       this.renderNewLineSwatches();
       this.resizeCanvas();
       this.loadClassicDemo();
+      this.markDocumentSaved(); // initial demo = clean baseline
       requestAnimationFrame(t => this.loop(t));
     }
 
@@ -4607,8 +4764,13 @@
         line.visible = l.visible;
         this.routes.lines.set(line.id, line);
       }
+      // References to nodes that no longer exist (saves from earlier versions) become explicit
+      // DELETED_NODE_REF markers now, so a later renumbering can never make them alias another node.
+      const liveNodeRef = nid => (this.graph.nodes.has(nid) ? nid : null);
       for (const r of snap.routes.items) {
-        const route = new Route(r.id, r.lineId, r.name, r.color, r.nodeIds, r.turnbackIndices, r.skipStopKeys || []);
+        const route = new Route(r.id, r.lineId, r.name, r.color,
+          stripRouteOrphans(remapRouteNodeRefs(r.nodeIds, liveNodeRef), this.graph), r.turnbackIndices,
+          remapSkipStopKeys(r.skipStopKeys || [], liveNodeRef));
         route.visible = r.visible;
         route.headwaySec = r.headwaySec;
         route.trainCount = r.trainCount;
@@ -4643,14 +4805,15 @@
             name: sd.name,
             color: sd.color,
             customTrainLength: sd.customTrainLength,
-            nodeIds: [...(sd.nodeIds || [])],
+            nodeIds: (sd.nodeIds || []).map(nid => (nid === '__GAP__' || this.graph.nodes.has(nid)) ? nid : '__GAP__'),
             turnbackIndices: new Set(sd.turnbackIndices || []),
-            skipStopKeys: new Set(sd.skipStopKeys || []),
+            skipStopKeys: remapSkipStopKeys(sd.skipStopKeys || [], nid => (this.graph.nodes.has(nid) ? nid : null)),
             selectedSegIdx: sd.selectedSegIdx ?? null,
             selectedNodeIdx: sd.selectedNodeIdx ?? null,
             insertAfterIdx: sd.insertAfterIdx ?? null,
             lastCutSlotIdx: sd.lastCutSlotIdx ?? null
           };
+          this.normalizeDraftState(this.routeDraft);
           if (this.mode !== 'route') {
             this.mode = 'route';
             document.querySelectorAll('#modeGroup .mode-btn').forEach(b => b.classList.toggle('active', b.dataset.mode === 'route'));
@@ -4706,13 +4869,14 @@
     }
 
     exportSave() {
+      const snapshot = this.captureSnapshot();
       const payload = {
         app: 'MetroSandbox',
         version: 1,
         exportedAt: new Date().toISOString(),
         theme: this.theme,
         blockDistance: this.dispatcher.blockDistance,
-        snapshot: this.captureSnapshot()
+        snapshot
       };
       const json = JSON.stringify(payload, null, 2);
       const blob = new Blob([json], { type: 'application/json;charset=utf-8' });
@@ -4724,39 +4888,428 @@
       a.click();
       a.remove();
       setTimeout(() => URL.revokeObjectURL(url), 1000);
+      // The browser download has been triggered: this exact content is now "last saved".
+      // (Whether the user then cancels the browser's save dialog is not observable from JS.)
+      this.markDocumentSaved(snapshot, payload.blockDistance);
       this.showToast('已导出线网与交路存档 (.json)');
+    }
+
+    // ---------------------------------------------------------------------
+    // Save-file validation (UB fix 1/2/9).
+    // Rejects any payload that this app's exportSave() could never produce.
+    // Every rule below mirrors a real generator in the code:
+    //   ids        'N'/'E'/'X'/'P'/'L'/'R' + integer, unique, < matching next*Id counter
+    //   edges      from/to must be existing nodes, from !== to, no duplicate track pair
+    //   formation  customTrainLength ∈ {120,180,240} (only the 4/6/8 编组 buttons set it)
+    //   trainCount integer 1..MAX_TRAINS_PER_ROUTE (UI −/+ never goes below 1)
+    //   line sliders speed 40–160 / dwell 0.5–15 / turnback 0.5–20, blockDistance 15–260
+    //   required fields (no fallback anywhere in restoreSnapshot → absence = crash / corrupt state)
+    //   must be present with the right type
+    // Backward compatibility (handoff §1.2: historical saves must keep importing): every field that
+    // restoreSnapshot/importSaveFile already gives a fallback for — bare snapshot without wrapper,
+    // platforms / routes / uiState / crossings / nextCrossingId / skipStopKeys / isSwitch / zLayer /
+    // speed·dwell·turnback / blockDistance / theme — may be ABSENT (older versions omitted them),
+    // but if present it must hold a value this app could have written.
+    // Fields that may legitimately reference deleted objects (route.nodeIds → removed node,
+    // crossing.edgeA/edgeB → removed edge, edge.platformId → removed platform) are only
+    // type-checked, because the editor itself can produce those states.
+    // ---------------------------------------------------------------------
+    validateSavePayload(parsed) {
+      const errors = [];
+      const MAX_ERRORS = 8;
+      const MAX_TRAINS_PER_ROUTE = 999; // needs a >130 km route to reach via the + button
+      const COORD_LIMIT = 1e7;
+      const fail = (msg) => { if (errors.length < MAX_ERRORS) errors.push(msg); };
+      const isObj = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
+      const isNum = (v) => typeof v === 'number' && Number.isFinite(v);
+      const isInt = (v) => Number.isInteger(v);
+      const isBool = (v) => typeof v === 'boolean';
+      const isStr = (v) => typeof v === 'string';
+      const isOptStr = (v) => v === undefined || v === null || typeof v === 'string';
+      const isColor = (v) => typeof v === 'string' && /^#[0-9a-fA-F]{6}$/.test(v);
+      const inRange = (v, lo, hi) => isNum(v) && v >= lo && v <= hi;
+      const idNum = (id, prefix) => {
+        if (!isStr(id)) return NaN;
+        const m = new RegExp('^' + prefix + '([1-9]\\d*)$').exec(id);
+        return m ? Number(m[1]) : NaN;
+      };
+      const checkIds = (arr, prefix, nextId, what) => {
+        const seen = new Set();
+        arr.forEach((it, i) => {
+          const n = idNum(it && it.id, prefix);
+          if (!Number.isFinite(n)) { fail(`${what}[${i}] 的编号 "${it && it.id}" 格式非法`); return; }
+          if (seen.has(it.id)) fail(`${what}编号 ${it.id} 重复`);
+          seen.add(it.id);
+          if (isInt(nextId) && n >= nextId) fail(`${what}编号 ${it.id} 不小于计数器 ${nextId}（会导致新对象编号冲突）`);
+        });
+        return seen;
+      };
+
+      if (!isObj(parsed)) return { ok: false, errors: ['文件内容不是存档对象'] };
+      const wrapped = parsed.snapshot !== undefined;
+      if (wrapped) {
+        if (parsed.app !== undefined && parsed.app !== 'MetroSandbox') fail(`不是本软件的存档（app = ${JSON.stringify(parsed.app)}）`);
+        if (parsed.version !== undefined && parsed.version !== 1) fail(`不支持的存档版本：${JSON.stringify(parsed.version)}`);
+        if (parsed.theme !== undefined && parsed.theme !== 'light' && parsed.theme !== 'dark') fail(`主题值非法：${JSON.stringify(parsed.theme)}`);
+        if (parsed.blockDistance !== undefined && !inRange(parsed.blockDistance, 15, 260)) fail(`闭塞距离 blockDistance 非法（应为 15–260）：${JSON.stringify(parsed.blockDistance)}`);
+      }
+      const src = wrapped ? parsed.snapshot : parsed;
+      if (!isObj(src)) { fail('snapshot 数据不是对象'); return { ok: false, errors }; }
+      const g = src.graph;
+      if (!isObj(g) || !Array.isArray(g.nodes) || !Array.isArray(g.edges)) {
+        fail('缺少或损坏轨道拓扑数据（graph.nodes / graph.edges）');
+        return { ok: false, errors };
+      }
+      if (g.crossings !== undefined && !Array.isArray(g.crossings)) fail('graph.crossings 不是数组');
+      if (src.platforms !== undefined && (!isObj(src.platforms) || !Array.isArray(src.platforms.items))) fail('站台数据 platforms 损坏（缺少 items 数组）');
+      if (src.routes !== undefined && (!isObj(src.routes) || !Array.isArray(src.routes.lines) || !Array.isArray(src.routes.items))) fail('线路/交路数据 routes 损坏（缺少 lines / items 数组）');
+      if (src.uiState !== undefined && src.uiState !== null && !isObj(src.uiState)) fail('界面状态 uiState 不是对象');
+      if (errors.length) return { ok: false, errors };
+      // Normalised copy handed to restoreSnapshot (same defaults the old importer applied).
+      const snap = {
+        ...src,
+        graph: { ...g, crossings: g.crossings || [] },
+        platforms: src.platforms || { nextId: 1, items: [] },
+        routes: src.routes || { nextLineId: 1, nextRouteId: 1, colorCursor: 0, lines: [], items: [] }
+      };
+      const pl = snap.platforms, rt = snap.routes, ui = isObj(src.uiState) ? src.uiState : {};
+
+      // ---- graph ----
+      for (const k of ['nextNodeId', 'nextEdgeId']) {
+        if (!isInt(g[k]) || g[k] < 1) fail(`计数器 graph.${k} 非法：${JSON.stringify(g[k])}`);
+      }
+      if (g.nextCrossingId !== undefined && (!isInt(g.nextCrossingId) || g.nextCrossingId < 1)) fail(`计数器 graph.nextCrossingId 非法：${JSON.stringify(g.nextCrossingId)}`);
+      g.nodes.forEach((n, i) => {
+        if (!isObj(n)) { fail(`节点[${i}] 不是对象`); return; }
+        if (!inRange(n.x, -COORD_LIMIT, COORD_LIMIT) || !inRange(n.y, -COORD_LIMIT, COORD_LIMIT)) fail(`节点 ${n.id} 坐标非法：(${n.x}, ${n.y})`);
+        if (n.label !== undefined && !isStr(n.label)) fail(`节点 ${n.id} 的名称 label 不是文本`);
+        if (n.isStationEnd !== undefined && !isBool(n.isStationEnd)) fail(`节点 ${n.id} 的 isStationEnd 不是布尔值`);
+        if (n.isSwitch !== undefined && !isBool(n.isSwitch)) fail(`节点 ${n.id} 的 isSwitch 不是布尔值`);
+        if (!isOptStr(n.platformId)) fail(`节点 ${n.id} 的 platformId 类型非法`);
+        if (n.isImplicit !== undefined && n.isImplicit !== true) fail(`节点 ${n.id} 的 isImplicit 值非法`);
+      });
+      if (errors.length) return { ok: false, errors };
+      const nodeIds = checkIds(g.nodes, 'N', g.nextNodeId, '节点');
+      const edgePairs = new Set();
+      g.edges.forEach((e, i) => {
+        if (!isObj(e)) { fail(`轨道[${i}] 不是对象`); return; }
+        if (!nodeIds.has(e.from) || !nodeIds.has(e.to)) fail(`轨道 ${e.id} 的端点 ${e.from} → ${e.to} 不存在（悬空轨道）`);
+        else if (e.from === e.to) fail(`轨道 ${e.id} 首尾为同一节点 ${e.from}`);
+        else {
+          const key = e.from < e.to ? e.from + '|' + e.to : e.to + '|' + e.from;
+          if (edgePairs.has(key)) fail(`节点 ${e.from} 与 ${e.to} 之间存在重复轨道`);
+          edgePairs.add(key);
+        }
+        if (!inRange(e.length, 0, COORD_LIMIT * 4)) fail(`轨道 ${e.id} 长度非法：${JSON.stringify(e.length)}`);
+        if (e.isStationTrack !== undefined && !isBool(e.isStationTrack)) fail(`轨道 ${e.id} 的 isStationTrack 不是布尔值`);
+        if (!isOptStr(e.platformId)) fail(`轨道 ${e.id} 的 platformId 类型非法`);
+        if (e.platformLength !== undefined && !inRange(e.platformLength, 0, COORD_LIMIT)) fail(`轨道 ${e.id} 的 platformLength 非法`);
+      });
+      checkIds(g.edges, 'E', g.nextEdgeId, '轨道');
+      snap.graph.crossings.forEach((c, i) => {
+        if (!isObj(c)) { fail(`交叉点[${i}] 不是对象`); return; }
+        if (!['level', 'overpass', 'underpass'].includes(c.type)) fail(`交叉点 ${c.id} 类型非法：${JSON.stringify(c.type)}`);
+        if (!inRange(c.x, -COORD_LIMIT, COORD_LIMIT) || !inRange(c.y, -COORD_LIMIT, COORD_LIMIT)) fail(`交叉点 ${c.id} 坐标非法`);
+        if (!isStr(c.edgeA) || !isStr(c.edgeB)) fail(`交叉点 ${c.id} 缺少关联轨道编号`);
+        if (!isOptStr(c.overEdgeId) || !isOptStr(c.underEdgeId)) fail(`交叉点 ${c.id} 上下层轨道编号类型非法`);
+      });
+      checkIds(snap.graph.crossings, 'X', g.nextCrossingId, '交叉点');
+
+      // ---- platforms ----
+      if (!isInt(pl.nextId) || pl.nextId < 1) fail(`计数器 platforms.nextId 非法：${JSON.stringify(pl.nextId)}`);
+      pl.items.forEach((p, i) => {
+        if (!isObj(p)) { fail(`站台[${i}] 不是对象`); return; }
+        if (!isStr(p.name)) fail(`站台 ${p.id} 缺少名称字段`);
+        else if (hasForbiddenNameChars(p.name)) fail(`站台 ${p.id} 的名称含有不允许的字符（< > " &）`);
+        if (!inRange(p.cx, -COORD_LIMIT, COORD_LIMIT) || !inRange(p.cy, -COORD_LIMIT, COORD_LIMIT)) fail(`站台 ${p.id} 坐标非法`);
+        if (!inRange(p.length, 1, COORD_LIMIT)) fail(`站台 ${p.id} 长度非法：${JSON.stringify(p.length)}`);
+        if (!inRange(p.width, 1, COORD_LIMIT)) fail(`站台 ${p.id} 宽度非法：${JSON.stringify(p.width)}`);
+        if (!isNum(p.angleDeg) || !isNum(p.rad)) fail(`站台 ${p.id} 角度非法`);
+        if (p.zLayer !== undefined && !isNum(p.zLayer)) fail(`站台 ${p.id} 层级 zLayer 非法`);
+        for (const k of ['overEdgeIds', 'underEdgeIds', 'overPlatIds', 'underPlatIds']) {
+          if (p[k] !== undefined && (!Array.isArray(p[k]) || !p[k].every(isStr))) fail(`站台 ${p.id} 的 ${k} 不是编号数组`);
+        }
+        const sides = p.sides;
+        if (!isObj(sides) || !isObj(sides['-1']) || !isObj(sides['1'])) fail(`站台 ${p.id} 缺少两侧(sides)数据`);
+        else for (const k of ['-1', '1']) {
+          if (!isOptStr(sides[k].type) || !isOptStr(sides[k].refId)) fail(`站台 ${p.id} 的 sides[${k}] 字段类型非法`);
+        }
+      });
+      checkIds(pl.items, 'P', pl.nextId, '站台');
+
+      // ---- lines / routes ----
+      if (!isInt(rt.nextLineId) || rt.nextLineId < 1) fail(`计数器 routes.nextLineId 非法：${JSON.stringify(rt.nextLineId)}`);
+      if (!isInt(rt.nextRouteId) || rt.nextRouteId < 1) fail(`计数器 routes.nextRouteId 非法：${JSON.stringify(rt.nextRouteId)}`);
+      if (!isInt(rt.colorCursor) || rt.colorCursor < 0) fail(`计数器 routes.colorCursor 非法：${JSON.stringify(rt.colorCursor)}`);
+      rt.lines.forEach((l, i) => {
+        if (!isObj(l)) { fail(`线路[${i}] 不是对象`); return; }
+        if (!isStr(l.name)) fail(`线路 ${l.id} 缺少名称字段`);
+        else if (hasForbiddenNameChars(l.name)) fail(`线路 ${l.id} 的名称含有不允许的字符（< > " &）`);
+        if (!isColor(l.color)) fail(`线路 ${l.id} 颜色非法：${JSON.stringify(l.color)}`);
+        if (l.visible !== undefined && !isBool(l.visible)) fail(`线路 ${l.id} 的 visible 不是布尔值`);
+        if (l.speedKmh !== undefined && !inRange(l.speedKmh, 40, 160)) fail(`线路 ${l.id} 速度非法（40–160 km/h）：${JSON.stringify(l.speedKmh)}`);
+        if (l.dwellSec !== undefined && !inRange(l.dwellSec, 0.5, 15)) fail(`线路 ${l.id} 停站时间非法（0.5–15 s）：${JSON.stringify(l.dwellSec)}`);
+        if (l.turnbackSec !== undefined && !inRange(l.turnbackSec, 0.5, 20)) fail(`线路 ${l.id} 折返时间非法（0.5–20 s）：${JSON.stringify(l.turnbackSec)}`);
+      });
+      const lineIds = checkIds(rt.lines, 'L', rt.nextLineId, '线路');
+      rt.items.forEach((r, i) => {
+        if (!isObj(r)) { fail(`交路[${i}] 不是对象`); return; }
+        if (!lineIds.has(r.lineId)) fail(`交路 ${r.id} 所属线路 ${r.lineId} 不存在`);
+        if (!isStr(r.name)) fail(`交路 ${r.id} 缺少名称字段`);
+        else if (hasForbiddenNameChars(r.name)) fail(`交路 ${r.id} 的名称含有不允许的字符（< > " &）`);
+        if (!isColor(r.color)) fail(`交路 ${r.id} 颜色非法：${JSON.stringify(r.color)}`);
+        if (!Array.isArray(r.nodeIds) || !r.nodeIds.every(isStr)) fail(`交路 ${r.id} 的站点序列 nodeIds 不是编号数组`);
+        // turnbackIndices are re-derived from geometry on load (Route.buildGeometry), so only the type is
+        // checked; out-of-range values were written by earlier versions for broken routes and are harmless.
+        if (r.turnbackIndices !== undefined && (!Array.isArray(r.turnbackIndices) || !r.turnbackIndices.every(x => isInt(x) && x >= 0))) fail(`交路 ${r.id} 的折返点 turnbackIndices 非法`);
+        if (r.skipStopKeys !== undefined && (!Array.isArray(r.skipStopKeys) || !r.skipStopKeys.every(isStr))) fail(`交路 ${r.id} 的跳停表 skipStopKeys 非法`);
+        if (r.visible !== undefined && !isBool(r.visible)) fail(`交路 ${r.id} 的 visible 不是布尔值`);
+        if (r.headwaySec !== undefined && (!isNum(r.headwaySec) || r.headwaySec <= 0)) fail(`交路 ${r.id} 的 headwaySec 非法：${JSON.stringify(r.headwaySec)}`);
+        if (r.trainCount !== undefined && (!isInt(r.trainCount) || r.trainCount < 1 || r.trainCount > MAX_TRAINS_PER_ROUTE)) fail(`交路 ${r.id} 配车数非法（应为 1–${MAX_TRAINS_PER_ROUTE} 的整数）：${JSON.stringify(r.trainCount)}`);
+        if (r.customTrainLength !== undefined && ![120, 180, 240].includes(r.customTrainLength)) fail(`交路 ${r.id} 编组长度非法（只能是 120/180/240m）：${JSON.stringify(r.customTrainLength)}`);
+      });
+      checkIds(rt.items, 'R', rt.nextRouteId, '交路');
+
+      // ---- uiState ----
+      if (ui.mode !== undefined && !['simulate', 'select', 'track', 'platform', 'route'].includes(ui.mode)) fail(`界面模式非法：${JSON.stringify(ui.mode)}`);
+      if (!isOptStr(ui.inspectedRouteId)) fail('uiState.inspectedRouteId 类型非法');
+      const d = ui.routeDraft;
+      if (d !== undefined && d !== null) {
+        if (!isObj(d)) fail('未完成交路草稿 routeDraft 不是对象');
+        else {
+          const optArr = (v, pred) => v === undefined || v === null || (Array.isArray(v) && v.every(pred));
+          if (!optArr(d.nodeIds, isStr)) fail('交路草稿的 nodeIds 不是编号数组');
+          if (!optArr(d.turnbackIndices, isInt)) fail('交路草稿的 turnbackIndices 不是整数数组');
+          if (!optArr(d.skipStopKeys, isStr)) fail('交路草稿的 skipStopKeys 不是字符串数组');
+          if (d.customTrainLength !== undefined && d.customTrainLength !== null && ![120, 180, 240].includes(d.customTrainLength)) fail(`交路草稿编组长度非法：${JSON.stringify(d.customTrainLength)}`);
+        }
+      }
+      return errors.length ? { ok: false, errors } : { ok: true, errors, snap };
+    }
+
+    // ---------------------------------------------------------------------
+    // Modal dialog (used by unsaved-changes prompt and rejected-import notice)
+    // buttons: [{ label, cls, onClick }] — dialog closes before onClick runs.
+    // ---------------------------------------------------------------------
+    showModalDialog({ title, message = '', details = [], danger = false, buttons = [] }) {
+      const mask = document.getElementById('appModalMask');
+      if (!mask) return;
+      const h = document.getElementById('appModalTitle');
+      h.textContent = title;
+      h.classList.toggle('danger', !!danger);
+      document.getElementById('appModalMsg').textContent = message;
+      const list = document.getElementById('appModalList');
+      list.innerHTML = '';
+      list.style.display = details.length ? '' : 'none';
+      for (const t of details) {
+        const li = document.createElement('li');
+        li.textContent = t;
+        list.appendChild(li);
+      }
+      const actions = document.getElementById('appModalActions');
+      actions.innerHTML = '';
+      const btns = buttons.length ? buttons : [{ label: '知道了', cls: 'btn-primary' }];
+      btns.forEach((b, i) => {
+        const el = document.createElement('button');
+        el.className = 'btn ' + (b.cls || '');
+        el.textContent = b.label;
+        el.addEventListener('click', () => {
+          this.hideModalDialog();
+          if (typeof b.onClick === 'function') b.onClick();
+        });
+        actions.appendChild(el);
+        if (i === btns.length - 1) setTimeout(() => el.focus(), 0);
+      });
+      this.modalCancel = () => {
+        this.hideModalDialog();
+        const c = btns.find(b => b.isCancel);
+        if (c && typeof c.onClick === 'function') c.onClick();
+      };
+      mask.classList.add('visible');
+    }
+
+    hideModalDialog() {
+      const mask = document.getElementById('appModalMask');
+      if (mask) mask.classList.remove('visible');
+      this.modalCancel = null;
+    }
+
+    isModalOpen() {
+      const mask = document.getElementById('appModalMask');
+      return !!(mask && mask.classList.contains('visible'));
+    }
+
+    // ---------------------------------------------------------------------
+    // Dirty tracking (UB fix 3/5). The "document" is exactly what exportSave()
+    // persists (graph / platforms / routes / blockDistance) plus a non-empty
+    // in-progress route draft. Train positions, camera, mode, selection and theme
+    // are NOT document content and never make the file dirty.
+    // Baseline ("last saved") is taken when: the built-in demo / blank save is loaded
+    // (startup, 载入演示, 清空画布), a save file is imported, or exportSave() triggers a download.
+    // ---------------------------------------------------------------------
+    getDocumentKey(snapshot = null, blockDistance = this.dispatcher.blockDistance) {
+      const s = snapshot || this.captureSnapshot();
+      const d = s.uiState && s.uiState.routeDraft;
+      const draft = d && d.nodeIds && d.nodeIds.length
+        ? [d.editingRouteId, d.lineId, d.name, d.color, d.customTrainLength, d.nodeIds, d.turnbackIndices, d.skipStopKeys]
+        : null;
+      return JSON.stringify([s.graph, s.platforms, s.routes, blockDistance, draft]);
+    }
+
+    markDocumentSaved(snapshot = null, blockDistance = this.dispatcher.blockDistance) {
+      try { this.savedDocKey = this.getDocumentKey(snapshot, blockDistance); } catch (_) { this.savedDocKey = null; }
+      this.updateUnsavedIndicator(true);
+    }
+
+    // Red dot on the folder (file menu) button while there are unsaved edits.
+    // Polled from loop() at most every 400 ms (the check serialises the document, so not per frame);
+    // force=true refreshes immediately (save / import / built-in load).
+    updateUnsavedIndicator(force = false) {
+      const now = performance.now();
+      if (!force && this._unsavedCheckAt && now - this._unsavedCheckAt < 400) return;
+      this._unsavedCheckAt = now;
+      const dirty = this.isDocumentDirty();
+      if (dirty === this._unsavedShown) return;
+      this._unsavedShown = dirty;
+      const btn = document.getElementById('btnFileMenu');
+      if (!btn) return;
+      btn.classList.toggle('has-unsaved', dirty);
+      btn.title = dirty ? '文件：新建 / 演示 / 导入 / 导出（有未保存的修改）' : '文件：新建 / 演示 / 导入 / 导出';
+    }
+
+    isDocumentDirty() {
+      if (typeof this.savedDocKey !== 'string') return false;
+      try { return this.getDocumentKey() !== this.savedDocKey; } catch (_) { return true; }
+    }
+
+    // If the current document has unsaved edits, ask Save / Don't save / Cancel.
+    confirmUnsavedThen(actionLabel, proceed) {
+      if (!this.isDocumentDirty()) { proceed(); return; }
+      this.showModalDialog({
+        title: '当前存档有未保存的修改',
+        message: `${actionLabel}将替换当前画布内容，且之前的操作记录会清空、无法撤回。是否先把当前内容导出保存？`,
+        buttons: [
+          { label: '取消', cls: '', isCancel: true },
+          { label: '不保存', cls: 'btn-danger', onClick: () => proceed() },
+          { label: '保存并继续', cls: 'btn-primary', onClick: () => { this.exportSave(); proceed(); } }
+        ]
+      });
+    }
+
+    showImportRejected(errors) {
+      this.showModalDialog({
+        title: '存档未导入',
+        danger: true,
+        message: '该文件不是本软件可以生成的合法存档，已拒绝导入，当前画布未做任何改动。发现的问题：',
+        details: errors.length ? errors : ['未知格式错误'],
+        buttons: [{ label: '知道了', cls: 'btn-primary', isCancel: true }]
+      });
     }
 
     importSaveFile(file) {
       if (!file) return;
       const reader = new FileReader();
       reader.onload = () => {
+        let parsed;
         try {
-          const parsed = JSON.parse(String(reader.result || ''));
-          const snap = parsed.snapshot || parsed;
-          if (!snap || !snap.graph || !Array.isArray(snap.graph.nodes) || !Array.isArray(snap.graph.edges)) {
-            this.showToast('存档格式无效：缺少轨道拓扑数据');
-            return;
-          }
-          if (!snap.platforms) snap.platforms = { nextId: 1, items: [] };
-          if (!snap.routes) snap.routes = { nextLineId: 1, nextRouteId: 1, colorCursor: 0, lines: [], items: [] };
-          this.pushHistory('导入存档');
-          this.restoreSnapshot(snap, true);
-          if (typeof parsed.blockDistance === 'number') {
-            this.dispatcher.blockDistance = clamp(parsed.blockDistance, 15, 260);
-            const sl = document.getElementById('blockDistSlider');
-            const vl = document.getElementById('blockDistVal');
-            if (sl) sl.value = String(this.dispatcher.blockDistance);
-            if (vl) vl.textContent = this.dispatcher.blockDistance + 'm';
-          }
-          this.fitToView();
-          this.refreshDiagnostics();
-          this.showToast(`已成功导入存档（${this.routes.lines.size} 条线路 / ${this.routes.routes.size} 条交路）`);
+          parsed = JSON.parse(String(reader.result || ''));
         } catch (err) {
-          this.showToast('导入失败：JSON 文件解析错误');
+          this.showImportRejected(['文件不是有效的 JSON（解析失败）']);
+          return;
         }
+        let check;
+        try { check = this.validateSavePayload(parsed); }
+        catch (err) { check = { ok: false, errors: ['存档结构无法识别'] }; }
+        if (!check.ok) {
+          this.showImportRejected(check.errors);
+          return;
+        }
+        this.confirmUnsavedThen('导入新存档', () => this.applyImportedSave(parsed, check.snap));
       };
       reader.readAsText(file, 'utf-8');
+    }
+
+    // Drop every transient interaction state that points into the current graph (UB fix 5).
+    resetTransientState() {
+      this.hideModalDialog();
+      this.hideInlinePrompt();
+      this.hideSnapPopover();
+      this.pendingTrackSnap = null;
+      this.hoveredCandidateEdge = null;
+      this.hoveredNodeId = null;
+      this.hoveredSnapPoint = null;
+      this.trackChainStartNode = null;
+      this.selectedEntity = null;
+      this.selectedTrainId = null;
+      this.selectedRouteId = null;
+    }
+
+    // Opening a save (import / built-in demo / blank) starts a new document: undo/redo history is
+    // cleared (the user was already offered to save), and the new content becomes the clean baseline.
+    startNewDocumentHistory() {
+      this.undoStack.length = 0;
+      this.redoStack.length = 0;
+      this.updateHistoryButtons();
+      this.markDocumentSaved();
+    }
+
+    setBlockDistance(v) {
+      this.dispatcher.blockDistance = clamp(v, 15, 260);
+      const sl = document.getElementById('blockDistSlider');
+      const vl = document.getElementById('blockDistVal');
+      if (sl) sl.value = String(this.dispatcher.blockDistance);
+      if (vl) vl.textContent = this.dispatcher.blockDistance + 'm';
+    }
+
+    // Built-in saves: 'demo' = classic demo network, 'blank' = empty canvas. Both use the default
+    // blocking distance (60 m, same as a fresh start) and behave exactly like importing a save file.
+    loadBuiltinSave(kind) {
+      this.resetTransientState();
+      this.setBlockDistance(60);
+      if (kind === 'demo') {
+        this.loadClassicDemo();
+        this.showToast('已载入内置演示存档');
+      } else {
+        this.graph.clear();
+        this.platforms.clear();
+        this.routes.clear();
+        this.dispatcher.clear();
+        this.routeDraft = null;
+        this.activeLineIdForDraft = null;
+        this.inspectedRouteId = null;
+        this.renderSubbar();
+        this.renderLineTree();
+        this.refreshDiagnostics();
+        this.showToast('已新建空白存档（画布已清空）');
+      }
+      this.startNewDocumentHistory();
+    }
+
+    // Atomic apply of an already-validated payload: on any exception the previous
+    // canvas is restored and the history stack is left untouched.
+    applyImportedSave(parsed, snap) {
+      if (!snap) {
+        const v = this.validateSavePayload(parsed);
+        if (!v.ok) { this.showImportRejected(v.errors); return; }
+        snap = v.snap;
+      }
+      const before = this.captureSnapshot();
+      const beforeBlock = this.dispatcher.blockDistance;
+      this.resetTransientState();
+      try {
+        this.restoreSnapshot(snap, true);
+      } catch (err) {
+        try { this.restoreSnapshot(before); } catch (_) {}
+        this.dispatcher.blockDistance = beforeBlock;
+        this.showImportRejected(['存档内容无法载入：' + (err && err.message ? err.message : String(err))]);
+        return;
+      }
+      if (typeof parsed.blockDistance === 'number') this.setBlockDistance(parsed.blockDistance);
+      // Theme is a per-user display preference: the save's `theme` field is NOT applied (by design).
+      this.fitToView();
+      this.refreshDiagnostics();
+      this.startNewDocumentHistory();
+      this.showToast(`已成功导入存档（${this.routes.lines.size} 条线路 / ${this.routes.routes.size} 条交路）`);
     }
 
     screenToWorld(sx, sy) {
@@ -4911,8 +5464,6 @@
       if (newMode !== 'route') {
         if (this.routeDraft) this.finishRouteDraft(true);
         this.routeDraft = null;
-        this.pendingRouteInsert = null;
-        this.markTurnbackMode = false;
       } else if (!this.activeLineIdForDraft && this.routes.lines.size > 0) {
         this.activeLineIdForDraft = this.routes.lines.keys().next().value;
       }
@@ -5013,40 +5564,82 @@
       if (pop) pop.classList.remove('visible');
     }
 
-    normalizeDraftGaps(ids) {
+    // Canonical draft form, modified in place:
+    //  - consecutive GAPs (incl. cyclic wrap) collapse to one;
+    //  - NO isolated points: a node whose incoming and outgoing slots are both broken is replaced by a GAP
+    //    (never just spliced out, which could silently join its neighbours). The only exception is
+    //    ids[keepIdx] — the blue '+' u currently being drawn from (e.g. the very first clicked point);
+    //  - the first element is a real node when possible.
+    // Returns the new index of ids[keepIdx] (or -1).
+    normalizeDraftGaps(ids, keepIdx = -1) {
       const GAP = '__GAP__';
-      let changed = true;
-      while (changed) {
-        changed = false;
-        // 1. Collapse consecutive GAPs (linear & cyclic wrap-around)
-        for (let i = 0; i < ids.length; i++) {
-          if (ids[i] === GAP && ids[(i + 1) % ids.length] === GAP) {
-            ids.splice((i + 1) % ids.length, 1);
+      const KEEP = {};
+      const ent = ids.map((id, i) => (i === keepIdx && id !== GAP ? { id, keep: KEEP } : { id }));
+      for (let guard = 0; guard < 100000; guard++) {
+        let changed = false;
+        for (let i = 0; i < ent.length; i++) {
+          if (ent[i].id === GAP && ent[(i + 1) % ent.length].id === GAP) {
+            ent.splice(ent.length === 1 ? 0 : (i + 1) % ent.length, 1);
             changed = true;
             break;
           }
         }
-        if (changed) continue;
-        // 2. Remove isolated orphan real node sandwiched between two GAPs (cyclic)
-        const realCount = ids.filter(x => x !== GAP).length;
-        if (realCount > 2) {
-          for (let i = 0; i < ids.length; i++) {
-            if (ids[i] === GAP) continue;
-            const prev = ids[(i - 1 + ids.length) % ids.length];
-            const next = ids[(i + 1) % ids.length];
-            if (prev === GAP && next === GAP) {
-              ids.splice(i, 1);
+        if (!changed) {
+          const r = ent.map(e => e.id);
+          for (let i = 0; i < ent.length; i++) {
+            if (ent[i].id === GAP || ent[i].keep === KEEP) continue;
+            if (this.isDraftNodeOrphan(r, i)) {
+              ent[i] = { id: GAP };
               changed = true;
               break;
             }
           }
         }
+        if (!changed) break;
       }
-      // Keep first element a real node when possible so indexing stays intuitive
-      if (ids.length > 1 && ids[0] === GAP) {
-        ids.push(ids.shift());
+      if (ent.length > 1 && ent[0].id === GAP) ent.push(ent.shift());
+      if (ent.length === 1 && ent[0].id === GAP) ent.length = 0;
+      ids.length = 0;
+      for (const e of ent) ids.push(e.id);
+      return ent.findIndex(e => e.keep === KEEP);
+    }
+
+    // Normalize a draft (or a draft history state) keeping its blue '+' on the same node.
+    normalizeDraftState(d) {
+      if (!d || !Array.isArray(d.nodeIds)) return;
+      const hasU = Number.isInteger(d.insertAfterIdx);
+      const before = d.nodeIds.join('|');
+      const k = this.normalizeDraftGaps(d.nodeIds, hasU ? d.insertAfterIdx : -1);
+      d.insertAfterIdx = (hasU && k >= 0) ? k : null;
+      if (d.nodeIds.join('|') !== before) { // indices moved: drop index-based selections
+        d.selectedSegIdx = null;
+        d.selectedNodeIdx = null;
+        if ('lastCutSlotIdx' in d) d.lastCutSlotIdx = null;
       }
-      return ids;
+    }
+
+    // A real draft node is isolated when the slot into it and the slot out of it are both broken.
+    isDraftNodeOrphan(ids, i) {
+      const GAP = '__GAP__';
+      const n = ids.length;
+      if (!n || ids[i] === GAP) return false;
+      if (!this.isDraftSlotBroken(ids, i)) return false;
+      const prevRawIdx = (i - 1 + n) % n;
+      if (ids[prevRawIdx] === GAP || prevRawIdx === i) return true;
+      return this.isDraftSlotBroken(ids, prevRawIdx);
+    }
+
+    // A draft slot (between ids[pos] and the next real node) is broken when a GAP marker sits there
+    // or the two nodes are not directly joined by a track. Drawing ('+') is only allowed from broken slots.
+    isDraftSlotBroken(ids, pos) {
+      const GAP = '__GAP__';
+      const n = ids.length;
+      if (n === 0 || ids[pos] === GAP || ids[pos] === undefined) return false;
+      if (n === 1) return true;
+      if (ids[(pos + 1) % n] === GAP) return true;
+      const target = this.getDraftTargetAfter(ids, pos);
+      if (!target || target === ids[pos]) return true;
+      return !this.graph.getEdgeBetween(ids[pos], target);
     }
 
     getDraftTargetAfter(ids, pos) {
@@ -5067,7 +5660,9 @@
       const idx = d.selectedNodeIdx;
       if (idx < 0 || idx >= d.nodeIds.length || d.nodeIds[idx] === '__GAP__') return;
       this.pushDraftHistory();
-      d.nodeIds.splice(idx, 1);
+      // Removing a node leaves a break in its place: its neighbours are never joined automatically,
+      // the user draws the replacement from the「断开 +」.
+      d.nodeIds[idx] = '__GAP__';
       this.normalizeDraftGaps(d.nodeIds);
       d.selectedNodeIdx = null;
       d.selectedSegIdx = null;
@@ -5098,9 +5693,31 @@
       // Focus the newly opened gap slot so user can either keep deleting segments or click '+' to re-route
       const newLeftIdx = ids.indexOf(leftNodeId);
       draft.lastCutSlotIdx = newLeftIdx >= 0 ? newLeftIdx : null;
-      if (draft.insertAfterIdx !== null && draft.insertAfterIdx >= ids.length) {
-        draft.insertAfterIdx = null;
+      // Indices shifted: never let the blue '+' silently jump to another node
+      draft.insertAfterIdx = null;
+      this.renderSubbar();
+      this.renderLineTree();
+    }
+
+    // '+' slot button: start drawing from u = nodeIds[idx] (only where the slot after it is broken);
+    // clicking the active blue '+' again stops drawing.
+    toggleDraftSlot(idx) {
+      const d = this.routeDraft;
+      if (!d || !Number.isInteger(idx) || idx < 0 || idx >= d.nodeIds.length || d.nodeIds[idx] === '__GAP__') return;
+      d.selectedSegIdx = null;
+      d.selectedNodeIdx = null;
+      d.lastCutSlotIdx = null;
+      if (d.insertAfterIdx !== idx && !this.isDraftSlotBroken(d.nodeIds, idx)) {
+        this.showToast('该处已连通，需先选中并删除线段（断开）后才能从这里绘制');
+        this.renderSubbar();
+        this.renderLineTree();
+        return;
       }
+      const nextU = (d.insertAfterIdx === idx) ? null : idx;
+      // the point we stop drawing from may be left isolated (e.g. a lone first point) -> drop it
+      const k = this.normalizeDraftGaps(d.nodeIds, nextU === null ? -1 : nextU);
+      d.insertAfterIdx = (nextU !== null && k >= 0) ? k : null;
+      if (d.insertAfterIdx !== null) this.focusNodeOnMap(d.nodeIds[d.insertAfterIdx]);
       this.renderSubbar();
       this.renderLineTree();
     }
@@ -5112,7 +5729,7 @@
       const ids = draft.nodeIds;
       const n = ids.length;
       const RIGHT_OFFSET = 6;
-      const hasWrap = n >= 3 && ids[0] !== GAP && ids[n - 1] !== GAP && (draft.editingRouteId || !!this.graph.getEdgeBetween(ids[n - 1], ids[0]));
+      const hasWrap = n >= 3 && ids[0] !== GAP && ids[n - 1] !== GAP;
       const segCount = hasWrap ? n : n - 1;
       let bestIdx = null;
       let bestD = threshold;
@@ -5167,23 +5784,6 @@
           this.pendingTrackSnap = null;
           this.hoveredCandidateEdge = null;
           this.renderSubbar();
-        });
-        return;
-      }
-      if (this.pendingRouteInsert) {
-        const { routeId, fromId, toId } = this.pendingRouteInsert;
-        const r = this.routes.routes.get(routeId);
-        bar.style.display = 'flex';
-        bar.innerHTML = `
-          <div class="mode-panel-row">
-            <span class="subbar-lbl" style="color:var(--accent)">点击节点插入 ${fromId} → ${toId}</span>
-            <button class="btn btn-xs" id="btnCancelRouteInsert">取消 (Esc)</button>
-          </div>
-        `;
-        document.getElementById('btnCancelRouteInsert').addEventListener('click', () => {
-          this.pendingRouteInsert = null;
-          this.renderSubbar();
-          this.renderLineTree();
         });
         return;
       }
@@ -5380,19 +5980,22 @@
             bar.innerHTML = '';
           } else {
             bar.style.display = 'flex';
-            const draftHint = hasSelSeg ? `已选线段 ${selA} → ${selB}` : `连续插入 ${insA} → ${insB}`;
+            const draftHint = hasSelSeg ? `已选线段 ${selA} → ${selB}` : `正在绘制：从 ${insA} 出发（断开处 → ${insB}）`;
             bar.innerHTML = `
               <div class="mode-panel-row" style="justify-content:space-between;">
                 <span class="subbar-lbl" style="font-weight:600;color:var(--accent)">${draftHint}</span>
                 ${hasSelSeg ? '<button class="btn btn-danger btn-xs" id="subDeleteDraftSeg">删除此线段</button>' : ''}
-                ${insIdx !== null && insIdx !== undefined ? '<button class="btn btn-xs" id="subStopInsert">结束插入</button>' : ''}
+                ${insIdx !== null && insIdx !== undefined ? '<button class="btn btn-xs" id="subStopInsert">停止绘制</button>' : ''}
               </div>
             `;
             const delSegBtn = document.getElementById('subDeleteDraftSeg');
             if (delSegBtn) delSegBtn.addEventListener('click', () => this.deleteSelectedDraftSegment());
             const stopInsBtn = document.getElementById('subStopInsert');
             if (stopInsBtn) stopInsBtn.addEventListener('click', () => {
-              if (this.routeDraft) this.routeDraft.insertAfterIdx = null;
+              if (this.routeDraft) {
+                this.routeDraft.insertAfterIdx = null;
+                this.normalizeDraftGaps(this.routeDraft.nodeIds);
+              }
               this.renderSubbar();
               this.renderLineTree();
             });
@@ -5489,7 +6092,6 @@
         undoStack: [],
         redoStack: []
       };
-      this.markTurnbackMode = false;
       this.setMode('route');
       this.updateHistoryButtons();
       this.showToast(`正在为「${line.name}」绘制下属交路，编辑完成后点击「闭合保存」`);
@@ -5501,7 +6103,6 @@
       this.activeLineIdForDraft = route.lineId;
       this.selectedRouteId = routeId;
       this.inspectedRouteId = routeId;
-      this.pendingRouteInsert = null;
       const draftNodes = [];
       const rawIds = route.nodeIds || [];
       for (let i = 0; i < rawIds.length; i++) {
@@ -5544,27 +6145,15 @@
       }
 
       if (!this.routeDraft) {
-        if (this.markTurnbackMode && this.selectedRouteId) {
-          const r = this.routes.routes.get(this.selectedRouteId);
-          if (r) {
-            const idx = r.nodeIds.indexOf(node.id);
-            if (idx !== -1) {
-              this.pushHistory('切换折返点');
-              if (r.turnbackIndices.has(idx)) r.turnbackIndices.delete(idx);
-              else r.turnbackIndices.add(idx);
-              r.buildGeometry(this.graph);
-              this.dispatcher.syncTrainsWithRoutes();
-              this.renderLineTree();
-              this.showToast(`已更新「${r.name}」折返点`);
-              return;
-            }
-          }
-        }
         this.startRouteDraft(this.activeLineIdForDraft || this.routes.lines.keys().next().value);
       }
 
       const draft = this.routeDraft;
-      if (draft.editingRouteId && (draft.insertAfterIdx === null || draft.insertAfterIdx === undefined)) {
+      const GAP = '__GAP__';
+      const isDrawing = draft.insertAfterIdx !== null && draft.insertAfterIdx !== undefined;
+      // Not drawing (no blue '+'): an empty draft starts drawing at the first clicked node (u = first point);
+      // otherwise a click only selects an existing occurrence of the node (for Delete).
+      if (!isDrawing && draft.nodeIds.some(x => x !== GAP)) {
         const matches = [];
         for (let i = 0; i < draft.nodeIds.length; i++) {
           if (draft.nodeIds[i] === node.id) matches.push(i);
@@ -5576,130 +6165,91 @@
           this.renderSubbar();
           this.renderLineTree();
         } else {
-          this.showToast('请先点击右侧「+」再插入新节点');
+          const anyBroken = draft.nodeIds.some((x, k) => x !== GAP && this.isDraftSlotBroken(draft.nodeIds, k));
+          this.showToast(anyBroken ? '请先点击草稿框里的「断开 +」，再从那里继续绘制' : '交路已全部连通：如需改线，先点线段选中并删除（断开），再点「断开 +」绘制');
         }
         return;
       }
       const _beforeDraftSnap = this.captureDraftState(draft);
       (() => {
-      if (this.markTurnbackMode) {
-        const idx = draft.nodeIds.lastIndexOf(node.id);
-        if (idx !== -1) {
-          if (draft.turnbackIndices.has(idx)) draft.turnbackIndices.delete(idx);
-          else draft.turnbackIndices.add(idx);
-          this.renderLineTree();
-        } else {
-          this.showToast('请先将该节点加入路径再标记折返点');
-        }
+      draft.selectedSegIdx = null;
+      draft.selectedNodeIdx = null;
+      draft.lastCutSlotIdx = null;
+      // First point: u = clicked node. The ring is still open (u -> start is unconnected), shown as a red dashed GAP.
+      if (!draft.nodeIds.some(x => x !== GAP)) {
+        draft.nodeIds = [node.id, GAP];
+        draft.insertAfterIdx = 0;
+        this.renderSubbar();
+        this.renderLineTree();
         return;
       }
+      // Drawing model: u = nodeIds[insertAfterIdx] (the blue '+'); the slot after u must be broken.
+      // Click v -> connect (u, v), u = v. Nothing is ever auto-completed / auto-closed.
+      let len = draft.nodeIds.length;
+      let pos = clamp(draft.insertAfterIdx, 0, Math.max(0, len - 1));
+      if (draft.nodeIds[pos] === GAP) pos = (pos - 1 + len) % len;
+      if (!this.isDraftSlotBroken(draft.nodeIds, pos)) {
+        draft.insertAfterIdx = null;
+        this.showToast('该处已连通，需先选中并删除线段（断开）后才能从这里绘制');
+        this.renderSubbar();
+        this.renderLineTree();
+        return;
+      }
+      const uId = draft.nodeIds[pos];
+      const prevCandidate = len >= 2 ? draft.nodeIds[(pos - 1 + len) % len] : null;
+      // Never hand the GAP marker (or a vanished node) to findRailPath as the incoming direction
+      const prevOfU = (prevCandidate && prevCandidate !== GAP && prevCandidate !== uId && this.graph.getNode(prevCandidate)) ? prevCandidate : null;
+      // Make the break explicit: a GAP marker right after u
+      let gapIdx = (pos + 1) % len;
+      if (draft.nodeIds[gapIdx] !== GAP) {
+        if (pos === len - 1) { draft.nodeIds.push(GAP); gapIdx = draft.nodeIds.length - 1; }
+        else { draft.nodeIds.splice(pos + 1, 0, GAP); gapIdx = pos + 1; }
+        len = draft.nodeIds.length;
+      }
+      const rightCandidate = draft.nodeIds[(gapIdx + 1) % len];
+      const rightId = (rightCandidate && rightCandidate !== GAP) ? rightCandidate : null;
 
-      // Continuous '+' insertion: insert node-by-node (auto-bridging from leftId) and keep inserting until connected to rightId!
-      if (draft.insertAfterIdx !== null && draft.insertAfterIdx !== undefined) {
-        const GAP = '__GAP__';
-        draft.selectedSegIdx = null;
-        draft.lastCutSlotIdx = null;
-        let len = draft.nodeIds.length;
-        let pos = clamp(draft.insertAfterIdx, 0, Math.max(0, len - 1));
-        if (draft.nodeIds[pos] === GAP) pos = (pos - 1 + len) % len;
-        const leftId = draft.nodeIds[pos];
-        const prevCandidate = len >= 2 ? draft.nodeIds[(pos - 1 + len) % len] : null;
-        const prevOfLeft = (prevCandidate && prevCandidate !== GAP) ? prevCandidate : null;
+      if (node.id === uId) {
+        this.showToast(`当前绘制起点已是 ${node.id}，请点击下一个节点`);
+        return;
+      }
+      const railPath = (fromId, toId) => {
+        if (this.graph.getEdgeBetween(fromId, toId)) return [fromId, toId];
+        const sp = this.graph.findRailPath(fromId, toId, prevOfU);
+        return (sp && sp.length > 1) ? sp : null;
+      };
 
-        // Ensure a GAP marker exists immediately after pos while inserting so partial detours stay visibly open until connected
-        const nextIdx = (pos + 1) % len;
-        let gapIdx;
-        if (draft.nodeIds[nextIdx] === GAP) {
-          gapIdx = nextIdx;
-        } else {
-          if (pos === len - 1) {
-            draft.nodeIds.push(GAP);
-            gapIdx = draft.nodeIds.length - 1;
-          } else {
-            draft.nodeIds.splice(pos + 1, 0, GAP);
-            gapIdx = pos + 1;
-          }
-          len = draft.nodeIds.length;
-        }
-        const rightCandidate = draft.nodeIds[(gapIdx + 1) % len];
-        const rightId = (rightCandidate && rightCandidate !== GAP) ? rightCandidate : null;
-
-        if (node.id === leftId) {
-          this.showToast(`当前插入起点已为 ${node.id}`);
+      // v is the node right after the break: the user explicitly connects (u, v) -> the break closes
+      if (rightId && node.id === rightId) {
+        const p = railPath(uId, rightId);
+        if (!p) {
+          this.showToast(`${uId} 与 ${rightId} 之间暂无连通路径`);
           return;
         }
-        // Clicking rightId directly attempts shortest-rail-path auto-bridge & closes the gap
-        if (rightId && node.id === rightId) {
-          const direct = !!this.graph.getEdgeBetween(leftId, rightId);
-          const pBridge = !direct ? this.graph.findRailPath(leftId, rightId, prevOfLeft) : null;
-          if (direct) {
-            draft.nodeIds.splice(gapIdx, 1);
-            draft.insertAfterIdx = null;
-          } else if (pBridge && pBridge.length >= 2) {
-            draft.nodeIds.splice(gapIdx, 1, ...pBridge.slice(1, -1));
-            draft.insertAfterIdx = null;
-          } else {
-            this.showToast(`${leftId} 与 ${rightId} 之间暂无连通路径`);
-            return;
-          }
-          this.renderSubbar();
-          this.renderLineTree();
-          return;
-        }
-
-        // Insert from leftId to clicked node right BEFORE the GAP marker
-        const directLeft = !!this.graph.getEdgeBetween(leftId, node.id);
-        const pLeft = !directLeft ? this.graph.findRailPath(leftId, node.id, prevOfLeft) : null;
-        const toInsert = directLeft ? [node.id] : (pLeft && pLeft.length > 1 ? pLeft.slice(1) : [node.id]);
-        draft.nodeIds.splice(gapIdx, 0, ...toInsert);
-        const newPos = gapIdx + toInsert.length - 1;
-        const newGapIdx = gapIdx + toInsert.length;
-
-        // Connected to rightId? Heal and remove GAP, then automatically exit continuous insert mode!
-        if (rightId && this.graph.getEdgeBetween(node.id, rightId)) {
-          draft.nodeIds.splice(newGapIdx, 1);
-          draft.insertAfterIdx = null;
-        } else {
-          // Stay in continuous insertion mode right after the newly inserted node!
-          draft.insertAfterIdx = newPos;
+        const mid = p.slice(1, -1);
+        draft.nodeIds.splice(gapIdx, 1, ...mid);
+        len = draft.nodeIds.length;
+        const vIdx = (gapIdx + mid.length) % len;
+        // u = v; keep drawing only if the slot after v is itself broken
+        draft.insertAfterIdx = this.isDraftSlotBroken(draft.nodeIds, vIdx) ? vIdx : null;
+        if (draft.insertAfterIdx === null) {
+          this.showToast(draft.editingRouteId ? `已连接 ${uId} → ${rightId}，断开处已全部接通` : `已连接 ${uId} → ${rightId}，交路已闭合，点击「闭合保存」保存`);
         }
         this.renderSubbar();
         this.renderLineTree();
         return;
       }
 
-      if (draft.nodeIds.length === 0) {
-        draft.nodeIds.push(node.id);
-        this.renderSubbar();
-        this.renderLineTree();
+      // Any other v: connect (u, v) before the break; the break stays open (red dashed) until the user closes it
+      const p = railPath(uId, node.id);
+      if (!p) {
+        // storing v unconnected would leave an isolated point -> refuse instead
+        this.showToast(`${uId} 与 ${node.id} 之间没有可走的轨道，无法连接`);
         return;
       }
-
-      const lastId = draft.nodeIds[draft.nodeIds.length - 1];
-      if (node.id === lastId) {
-        this.showToast(`当前末端已是 ${node.id}，请点击下一个节点`);
-        return;
-      }
-
-      // For brand-new drafts, clicking start node when >=2 nodes attempts save if directly connected
-      if (!draft.editingRouteId && node.id === draft.nodeIds[0] && draft.nodeIds.length >= 2 && this.graph.getEdgeBetween(lastId, node.id)) {
-        this.finishRouteDraft();
-        return;
-      }
-
-      // If non-adjacent to lastId, automatically bridge via physics-aware rail shortest path!
-      if (this.graph.getEdgeBetween(lastId, node.id)) {
-        draft.nodeIds.push(node.id);
-      } else {
-        const prevOfLast = draft.nodeIds.length >= 2 ? draft.nodeIds[draft.nodeIds.length - 2] : null;
-        const sp = this.graph.findRailPath(lastId, node.id, prevOfLast);
-        if (sp && sp.length > 1) {
-          draft.nodeIds.push(...sp.slice(1));
-        } else {
-          draft.nodeIds.push(node.id);
-          this.showToast(`提示：${lastId} 与 ${node.id} 尚不连通，已暂存节点`);
-        }
-      }
+      const toInsert = p.slice(1);
+      draft.nodeIds.splice(gapIdx, 0, ...toInsert);
+      draft.insertAfterIdx = gapIdx + toInsert.length - 1;
       this.renderSubbar();
       this.renderLineTree();
       })();
@@ -5719,16 +6269,21 @@
     finishRouteDraft(silent = false) {
       const draft = this.routeDraft;
       if (!draft) return;
-      const rawClean = draft.nodeIds.filter(x => x !== '__GAP__');
-      if (rawClean.length === 0 && !draft.editingRouteId) {
+      // Saving never auto-completes: every open break (GAP) is kept as a ROUTE_BREAK_REF marker, so a
+      // route with breaks is saved 停运 and reopens in the editor with the same breaks. Isolated points
+      // are dropped first (no exemption for the blue '+' at save time).
+      const strictIds = [...draft.nodeIds];
+      this.normalizeDraftGaps(strictIds);
+      if (!strictIds.some(x => x !== '__GAP__') && !draft.editingRouteId) {
         this.routeDraft = null;
         return;
       }
-      const cleaned = [];
-      for (const nid of rawClean) {
-        if (cleaned.length === 0 || cleaned[cleaned.length - 1] !== nid) cleaned.push(nid);
+      const deduped = [];
+      for (const nid of strictIds.map(x => (x === '__GAP__' ? ROUTE_BREAK_REF : x))) {
+        if (deduped.length === 0 || isRouteMarker(nid) || deduped[deduped.length - 1] !== nid) deduped.push(nid);
       }
-      if (cleaned.length > 1 && cleaned[0] === cleaned[cleaned.length - 1]) cleaned.pop();
+      if (deduped.length > 1 && !isRouteMarker(deduped[0]) && deduped[0] === deduped[deduped.length - 1]) deduped.pop();
+      const cleaned = stripRouteOrphans(collapseRouteMarkers(deduped), this.graph);
 
       let saved = null;
       if (draft.editingRouteId && this.routes.routes.has(draft.editingRouteId)) {
@@ -5747,7 +6302,10 @@
           trainCount: 1,
           headwaySec: 18,
           customTrainLength: draft.customTrainLength || 120,
-          skipStopKeys: Array.from(draft.skipStopKeys || [])
+          skipStopKeys: Array.from(draft.skipStopKeys || []),
+          // An illegal new route (not closed, disconnected, single node …) is kept as 停运 instead of
+          // being discarded; the diagnostics panel explains why and「编辑」can repair it.
+          allowBroken: true
         });
       }
 
@@ -5764,6 +6322,8 @@
       this.refreshDiagnostics();
       if (saved.shortPlatformError) {
         this.showToast(`已保存，但停靠站台最短 ${saved.shortPlatformError.minPlatformLength}m < ${saved.trainLength}m 编组，该交路已停运`);
+      } else if (!saved.runnable && saved.brokenReason) {
+        this.showToast(`已保存「${saved.name}」，但${saved.brokenReason}，该交路已停运，请点「编辑」修复`);
       } else if (saved.invalidUturns && saved.invalidUturns.length > 0) {
         const firstBad = saved.invalidUturns[0];
         this.showToast(`已保存，但检测到「${firstBad.nodeId}」存在 ${firstBad.angleDeg}° 非法道岔折返，请点「编辑」调整`);
@@ -5801,7 +6361,7 @@
         const isGapAfter = nextRaw === GAP;
         const targetNextId = this.getDraftTargetAfter(d.nodeIds, idx);
         const edge = (!isGapAfter && targetNextId) ? this.graph.getEdgeBetween(nid, targetNextId) : null;
-        const broken = isGapAfter || (len >= 2 && targetNextId && !edge);
+        const broken = this.isDraftSlotBroken(d.nodeIds, idx);
         const isSegEnd = idx === selA || idx === selB;
         const isCutFocus = d.lastCutSlotIdx === idx;
         let platChip = '';
@@ -5817,7 +6377,7 @@
             <button class="loop-chip-del" data-draft-del="${idx}" title="移除节点">×</button>
           </span>
           ${platChip}
-          <button class="loop-slot-btn ${isGapAfter ? 'gap-slot' : ''} ${isSlot ? 'active' : ''} ${isCutFocus ? 'seg-selected' : ''}" data-draft-slot="${idx}" title="${isGapAfter ? `已断开，点击在 ${nid} 与 ${targetNextId || ''} 之间连续插入节点` : `在 ${nid} 与 ${targetNextId || ''} 之间连续插入节点`}">${isGapAfter ? '断开 +' : '+'}</button>
+          <button class="loop-slot-btn ${broken ? 'gap-slot' : 'locked'} ${isSlot ? 'active' : ''} ${isCutFocus ? 'seg-selected' : ''}" data-draft-slot="${idx}" title="${isSlot ? `正在从 ${nid} 绘制，再次点击停止绘制` : (broken ? `已断开，点击从 ${nid} 开始绘制（${nid} → ${targetNextId || ''}）` : `${nid} → ${targetNextId || ''} 已连通；需先选中并删除线段才能从这里绘制`)}">${broken ? '断开 +' : '+'}</button>
         `;
       }).join('');
       const nodeCount = d.nodeIds.filter(x => x !== '__GAP__').length;
@@ -5825,7 +6385,7 @@
         <div class="draft-box" style="${d.editingRouteId ? 'margin-top:6px;' : ''}">
           ${d.editingRouteId ? `
             <div style="display:flex;justify-content:space-between;align-items:center;font-size:11px;color:var(--text-muted);">
-              <span>点击线段选中删除 · 点 + 连续插点</span>
+              <span>点击线段选中删除（断开）· 点「断开 +」开始绘制</span>
               <strong style="color:var(--accent);">${nodeCount} 节点</strong>
             </div>
           ` : `
@@ -5876,26 +6436,12 @@
         this.renderLineTree();
       }));
       wrap.querySelectorAll('[data-draft-del]').forEach(btn => btn.addEventListener('click', () => {
-        this.pushDraftHistory();
-        const idx = Number(btn.dataset.draftDel);
-        this.routeDraft.nodeIds.splice(idx, 1);
-        this.normalizeDraftGaps(this.routeDraft.nodeIds);
-        this.routeDraft.selectedSegIdx = null;
-        this.routeDraft.insertAfterIdx = null;
-        this.renderSubbar();
-        this.renderLineTree();
+        // same path as Delete on a selected node: leaves a break in its place (neighbours never joined)
+        this.routeDraft.selectedNodeIdx = Number(btn.dataset.draftDel);
+        this.deleteSelectedDraftNode();
       }));
       wrap.querySelectorAll('[data-draft-slot]').forEach(btn => btn.addEventListener('click', () => {
-        const idx = Number(btn.dataset.draftSlot);
-        this.routeDraft.selectedSegIdx = null;
-        this.routeDraft.selectedNodeIdx = null;
-        this.routeDraft.lastCutSlotIdx = null;
-        this.routeDraft.insertAfterIdx = (this.routeDraft.insertAfterIdx === idx) ? null : idx;
-        if (this.routeDraft.insertAfterIdx !== null) {
-          this.focusNodeOnMap(this.routeDraft.nodeIds[idx]);
-        }
-        this.renderSubbar();
-        this.renderLineTree();
+        this.toggleDraftSlot(Number(btn.dataset.draftSlot));
       }));
       const scrollTarget = wrap.querySelector('#draftNodesList .loop-chip.seg-selected, #draftNodesList .loop-slot-btn.active, #draftNodesList .loop-slot-btn.seg-selected');
       if (scrollTarget) {
@@ -5912,6 +6458,9 @@
     }
 
     renderLineTree() {
+      // Safety net for "no isolated points, ever": every draft operation ends in renderLineTree, so the
+      // draft is re-normalized here (keeps the blue '+'; a no-op when the draft is already canonical).
+      if (this.routeDraft) this.normalizeDraftState(this.routeDraft);
       this.updateHistoryButtons();
       const wrap = document.getElementById('treeWrap');
       const isSimMode = this.mode === 'simulate';
@@ -6046,25 +6595,10 @@
           }
         }
         document.getElementById('detailDecTrain').addEventListener('click', () => {
-          if (r.trainCount > 1) {
-            this.pushHistory('调整配车');
-            r.trainCount--;
-            const removedId = this.dispatcher.removeTrainFromRoute(r);
-            if (removedId && this.selectedTrainId === removedId) this.selectedTrainId = null;
-            this.renderLineTree();
-            this.refreshDiagnostics();
-          }
+          this.decRouteTrainCount(r);
         });
         document.getElementById('detailIncTrain').addEventListener('click', () => {
-          const added = this.dispatcher.addTrainToRoute(r, true);
-          if (!added) {
-            this.showToast(r.runnable ? '线路空间已满，不能再加这么多车（继续加车会导致列车重叠）' : '交路当前已停运，无法加车');
-            return;
-          }
-          this.pushHistory('调整配车');
-          r.trainCount++;
-          this.renderLineTree();
-          this.refreshDiagnostics();
+          this.incRouteTrainCount(r);
         });
         const enableEditBtn = document.getElementById('btnEnableDetailEdit');
         if (enableEditBtn) {
@@ -6108,7 +6642,6 @@
         document.getElementById('btnNewDraftBack').addEventListener('click', () => {
           if (this.routeDraft) this.finishRouteDraft(true);
           this.routeDraft = null;
-          this.pendingRouteInsert = null;
           this.renderSubbar();
           this.renderLineTree();
         });
@@ -6387,10 +6920,6 @@
             });
           });
         }
-        const editBtn = item.querySelector('[data-action="edit-route"]');
-        if (editBtn) editBtn.addEventListener('click', () => {
-          this.startEditRoute(rid);
-        });
         const delBtn = item.querySelector('[data-action="delete-route"]');
         if (delBtn) delBtn.addEventListener('click', () => {
           this.pushHistory('删除交路');
@@ -6402,68 +6931,10 @@
           this.renderLineTree();
         });
         item.querySelector('[data-action="dec-train"]').addEventListener('click', () => {
-          if (route.trainCount > 1) {
-            this.pushHistory('调整配车');
-            route.trainCount--;
-            const removedId = this.dispatcher.removeTrainFromRoute(route);
-            if (removedId && this.selectedTrainId === removedId) this.selectedTrainId = null;
-            this.renderLineTree();
-            this.refreshDiagnostics();
-          }
+          this.decRouteTrainCount(route);
         });
         item.querySelector('[data-action="inc-train"]').addEventListener('click', () => {
-          const added = this.dispatcher.addTrainToRoute(route, true);
-          if (!added) {
-            this.showToast(route.runnable ? '线路空间已满，不能再加这么多车（继续加车会导致列车重叠）' : '交路当前已停运，无法加车');
-            return;
-          }
-          this.pushHistory('调整配车');
-          route.trainCount++;
-          this.renderLineTree();
-          this.refreshDiagnostics();
-        });
-        item.querySelectorAll('[data-action="toggle-stop-key"]').forEach(btn => {
-          btn.addEventListener('click', () => {
-            const k = btn.dataset.stopKey;
-            this.pushHistory('切换停站/通过');
-            if (!route.skipStopKeys) route.skipStopKeys = new Set();
-            if (route.skipStopKeys.has(k)) route.skipStopKeys.delete(k);
-            else route.skipStopKeys.add(k);
-            route.buildGeometry(this.graph);
-            this.renderLineTree();
-            this.refreshDiagnostics();
-            this.showToast(`已切换为「${route.skipStopKeys.has(k) ? '贴站台不停通过' : '站台停靠'}」`);
-          });
-        });
-        item.querySelectorAll('[data-action="insert-between"]').forEach(btn => {
-          btn.addEventListener('click', () => {
-            const afterIdx = Number(btn.dataset.afterIdx);
-            const fromId = route.nodeIds[afterIdx];
-            const toId = route.nodeIds[(afterIdx + 1) % route.nodeIds.length];
-            this.setMode('route');
-            this.pendingRouteInsert = { routeId: rid, afterIndex: afterIdx, fromId, toId };
-            this.focusNodeOnMap(fromId);
-            this.renderSubbar();
-            this.renderLineTree();
-            this.showToast(`请点击画布上的节点，插入到 ${fromId} → ${toId} 之间`);
-          });
-        });
-        item.querySelectorAll('[data-action="remove-loop-node"]').forEach(btn => {
-          btn.addEventListener('click', () => {
-            const nIdx = Number(btn.dataset.nidx);
-            this.pushHistory('删除交路环节点');
-            const res = this.routes.removeNodeFromRoute(rid, nIdx);
-            if (!res.ok) {
-              this.undoStack.pop();
-              this.updateHistoryButtons();
-              this.showToast(res.reason);
-              return;
-            }
-            this.dispatcher.syncTrainsWithRoutes();
-            this.renderLineTree();
-            this.refreshDiagnostics();
-            this.showToast(`已从「${route.name}」移除节点并自动重连闭环`);
-          });
+          this.incRouteTrainCount(route);
         });
       });
     }
@@ -6529,6 +7000,40 @@
         this.lastDiagCheck = nowMs;
         this.refreshDiagnostics();
       }
+    }
+
+    // "−" / "+" on a route (shared by the route detail panel and the line tree).
+    decRouteTrainCount(route) {
+      if (!route || route.trainCount <= 1) return;
+      this.pushHistory('调整配车');
+      route.trainCount--;
+      const removedId = this.dispatcher.removeTrainFromRoute(route);
+      if (removedId && this.selectedTrainId === removedId) this.selectedTrainId = null;
+      this.renderLineTree();
+      this.refreshDiagnostics();
+    }
+
+    incRouteTrainCount(route) {
+      if (!route) return;
+      // 停运: only the configured count changes; the trains are placed when the route runs again.
+      if (!route.runnable) {
+        if (route.trainCount >= 999) { this.showToast('配车数已达上限 999'); return; }
+        this.pushHistory('调整配车');
+        route.trainCount++;
+        this.showToast(`交路停运中：配车数已改为 ${route.trainCount}，恢复运营后按此数量发车`);
+        this.renderLineTree();
+        this.refreshDiagnostics();
+        return;
+      }
+      const added = this.dispatcher.addTrainToRoute(route, true);
+      if (!added) {
+        this.showToast('线路空间已满，不能再加这么多车（继续加车会导致列车重叠）');
+        return;
+      }
+      this.pushHistory('调整配车');
+      route.trainCount++;
+      this.renderLineTree();
+      this.refreshDiagnostics();
     }
 
     deleteSelectedEntity() {
@@ -7570,6 +8075,7 @@
           return uniq;
         };
         const drawnSegColors = new Set();
+        const edgeNormals = new Map(); // edgeId -> [nx, ny]; canonical normal depends only on edge endpoints
         for (const route of this.routes.routes.values()) {
           if (soloRouteId && route.id !== soloRouteId) continue;
           if (!soloRouteId && !this.routes.isRouteVisible(route)) continue;
@@ -7581,23 +8087,43 @@
           ctx.globalAlpha = 0.94;
           ctx.strokeStyle = effColor;
           ctx.lineWidth = isSel ? 4.2 : 3.0;
-          for (const seg of route.segments) {
+          // PERF: accumulate this route's segments into alternating even/odd paths and stroke
+          // each path once. Consecutive segments (which share endpoints) always land in
+          // different stroke() calls, so round-cap overlap at joints composites exactly as
+          // per-segment drawing did — while ~800 per-segment stroke() calls collapse to ≤2 per route.
+          const batches = [[], []];
+          const _nSeg = route.segments.length;
+          let _closureBatch = -1;
+          if (_nSeg >= 2 && (_nSeg & 1) === 1) {
+            const _s0 = route.segments[0], _sN = route.segments[_nSeg - 1];
+            if (Math.round(_s0.ax) === Math.round(_sN.bx) && Math.round(_s0.ay) === Math.round(_sN.by)) {
+              _closureBatch = 2; batches.push([]);
+            }
+          }
+          for (let _i = 0; _i < _nSeg; _i++) {
+            const seg = route.segments[_i];
             const edge = this.graph.edges.get(seg.edgeId);
             // Unified track pass: draw all route segments together regardless of layer
             const slots = getSlotsForEdge(seg.edgeId, route);
             const k = slots.length;
             const idx = Math.max(0, slots.indexOf(effKey));
-            let nx = -seg.ty, ny = seg.tx;
-            if (edge) {
-              const a = this.graph.getNode(edge.from);
-              const b = this.graph.getNode(edge.to);
-              if (a && b) {
-                // Globally canonical direction (+x right, or +y down if vertical) so parallel co-running lines NEVER twist (不拧麻花)!
-                let dx = b.x - a.x, dy = b.y - a.y;
-                if (dx < -1e-3 || (Math.abs(dx) <= 1e-3 && dy < 0)) { dx = -dx; dy = -dy; }
-                const elen = Math.hypot(dx, dy) || 1;
-                nx = -dy / elen;
-                ny = dx / elen;
+            let nx, ny;
+            const _nrm = edgeNormals.get(seg.edgeId);
+            if (_nrm !== undefined) { nx = _nrm[0]; ny = _nrm[1]; }
+            else {
+              nx = -seg.ty; ny = seg.tx;
+              if (edge) {
+                const a = this.graph.getNode(edge.from);
+                const b = this.graph.getNode(edge.to);
+                if (a && b) {
+                  // Globally canonical direction (+x right, or +y down if vertical) so parallel co-running lines NEVER twist (不拧麻花)!
+                  let dx = b.x - a.x, dy = b.y - a.y;
+                  if (dx < -1e-3 || (Math.abs(dx) <= 1e-3 && dy < 0)) { dx = -dx; dy = -dy; }
+                  const elen = Math.hypot(dx, dy) || 1;
+                  nx = -dy / elen;
+                  ny = dx / elen;
+                  edgeNormals.set(seg.edgeId, [nx, ny]);
+                }
               }
             }
             const offset = k > 1 ? (idx - (k - 1) / 2) * 5.2 : 0;
@@ -7608,9 +8134,15 @@
             const segDedupKey = (pA <= pB ? `${pA}|${pB}` : `${pB}|${pA}`) + `|${effKey}`;
             if (!isSel && drawnSegColors.has(segDedupKey)) continue;
             drawnSegColors.add(segDedupKey);
+            batches[(_i === _nSeg - 1 && _closureBatch === 2) ? 2 : (_i & 1)].push(x1, y1, x2, y2);
+          }
+          for (const _bp of batches) {
+            if (_bp.length === 0) continue;
             ctx.beginPath();
-            ctx.moveTo(x1, y1);
-            ctx.lineTo(x2, y2);
+            for (let _j = 0; _j < _bp.length; _j += 4) {
+              ctx.moveTo(_bp[_j], _bp[_j + 1]);
+              ctx.lineTo(_bp[_j + 2], _bp[_j + 3]);
+            }
             ctx.stroke();
           }
           ctx.restore();
@@ -7624,7 +8156,7 @@
         const RIGHT_OFFSET = 6; // Offset strictly to the RIGHT of travel direction so A->B and B->A separate cleanly!
         ctx.save();
         ctx.lineCap = 'round';
-        const hasWrap = n >= 3 && ids[0] !== GAP && ids[n - 1] !== GAP && (this.routeDraft.editingRouteId || !!this.graph.getEdgeBetween(ids[n - 1], ids[0]));
+        const hasWrap = n >= 3 && ids[0] !== GAP && ids[n - 1] !== GAP;
         const segCount = (hasWrap || ids[n - 1] === GAP) ? n : n - 1;
         for (let i = 0; i < segCount; i++) {
           if (ids[i] === GAP) continue;
@@ -7741,15 +8273,13 @@
       }
 
       const showNodes = this.mode !== 'simulate';
-      const showNodeIds = Boolean(this.routeDraft || this.pendingRouteInsert);
+      const showNodeIds = Boolean(this.routeDraft);
       const validNextIds = new Set();
-      if (this.routeDraft && this.routeDraft.nodeIds.length > 0) {
-        const tipId = this.routeDraft.nodeIds[this.routeDraft.nodeIds.length - 1];
-        for (const nb of this.graph.getNeighbors(tipId)) validNextIds.add(nb.nodeId);
-      }
-      if (this.pendingRouteInsert) {
-        validNextIds.add(this.pendingRouteInsert.fromId);
-        validNextIds.add(this.pendingRouteInsert.toId);
+      if (this.routeDraft && this.routeDraft.insertAfterIdx !== null && this.routeDraft.insertAfterIdx !== undefined) {
+        const tipId = this.routeDraft.nodeIds[this.routeDraft.insertAfterIdx];
+        if (tipId && tipId !== '__GAP__' && this.graph.getNode(tipId)) {
+          for (const nb of this.graph.getNeighbors(tipId)) validNextIds.add(nb.nodeId);
+        }
       }
 
       const bridgeBendNodeIds = new Set();
@@ -8819,6 +9349,21 @@
       ctx.translate(this.cam.x, this.cam.y);
       ctx.scale(this.cam.zoom, this.cam.zoom);
 
+      // PERF: build nodeId -> incident-edges[] index once for this render pass (O(E) instead
+      // of O(E) per getIncidentEdges call). Cleared below; mutations also clear it defensively.
+      const _adj = new Map();
+      for (const e of this.graph.edges.values()) {
+        let la = _adj.get(e.from);
+        if (!la) { la = []; _adj.set(e.from, la); }
+        la.push(e);
+        if (e.to !== e.from) {
+          let lb = _adj.get(e.to);
+          if (!lb) { lb = []; _adj.set(e.to, lb); }
+          lb.push(e);
+        }
+      }
+      this.graph._frameAdj = _adj;
+
       this._frameCoMap = (this.showRoutes || this.inspectedRouteId) && !this.routeDraft ? this.routes.getEdgeCoRunningMap() : null;
       this._frameFilletData = this.graph.computeTrackFilletData();
       this._frameBridgeHiddenNodeIds = null;
@@ -8896,6 +9441,7 @@
       this._frameCarsByEdge = null;
       this._frameEdgeZMap = null;
       this.platforms._frameEdgeZMap = null;
+      this.graph._frameAdj = null;
       ctx.restore();
     }
 
@@ -8906,6 +9452,7 @@
         this.dispatcher.step(dt);
         this.render();
         this.updateLivePanelStats();
+        this.updateUnsavedIndicator();
       } catch (err) {
         console.error('Sandbox loop error:', err);
       } finally {
@@ -9243,6 +9790,7 @@
     }
 
     cleanupAndRenumberGraph() {
+      this.graph._frameAdj = null; // direct edges.delete / from-to rewrites below bypass TrackGraph methods
       // 1. Delete all collinear intermediate (180°, degree 2) non-station nodes and merge their two edges
       let changed = true;
       while (changed) {
@@ -9286,11 +9834,21 @@
             if (c.underEdgeId === e1.id || c.underEdgeId === e2.id) c.underEdgeId = eNew.id;
           }
           const stripFromRoute = (ids) => ids.filter(nid => nid !== n.id);
+          const keepOtherNodes = nid => (nid === n.id ? null : nid);
           for (const r of this.routes.routes.values()) {
             if (r.nodeIds.includes(n.id)) r.nodeIds = stripFromRoute(r.nodeIds);
+            if (r.skipStopKeys && r.skipStopKeys.size > 0) r.skipStopKeys = remapSkipStopKeys(r.skipStopKeys, keepOtherNodes);
           }
           if (this.routeDraft && this.routeDraft.nodeIds.includes(n.id)) {
             this.routeDraft.nodeIds = stripFromRoute(this.routeDraft.nodeIds);
+          }
+          if (this.routeDraft) {
+            for (const st of [...(this.routeDraft.undoStack || []), ...(this.routeDraft.redoStack || [])]) {
+              if (st && Array.isArray(st.nodeIds) && st.nodeIds.includes(n.id)) st.nodeIds = stripFromRoute(st.nodeIds);
+            }
+          }
+          if (this.routeDraft && this.routeDraft.skipStopKeys && this.routeDraft.skipStopKeys.size > 0) {
+            this.routeDraft.skipStopKeys = remapSkipStopKeys(this.routeDraft.skipStopKeys, keepOtherNodes);
           }
           this.platforms.handleEdgesMerged(e1.id, e2.id, eNew.id);
           this.graph.edges.delete(e1.id);
@@ -9328,11 +9886,26 @@
       for (const cr of this.graph.crossings.values()) {
         if (cr.bendNodeId && idMap.has(cr.bendNodeId)) cr.bendNodeId = idMap.get(cr.bendNodeId);
       }
+      // Routes: every id goes through idMap. Ids of deleted nodes are NOT kept as-is (after renumbering
+      // 'N5' would name the old N6) but become DELETED_NODE_REF; skip-stop keys "A->B" are renumbered
+      // with the same map (keys touching a deleted node are dropped).
+      const mapNodeId = nid => idMap.get(nid) || null;
       for (const r of this.routes.routes.values()) {
-        r.nodeIds = r.nodeIds.map(nid => idMap.get(nid) || nid);
+        r.nodeIds = stripRouteOrphans(remapRouteNodeRefs(r.nodeIds, mapNodeId), this.graph);
+        r.skipStopKeys = remapSkipStopKeys(r.skipStopKeys, mapNodeId);
       }
       if (this.routeDraft) {
-        this.routeDraft.nodeIds = this.routeDraft.nodeIds.map(nid => nid === '__GAP__' ? '__GAP__' : (idMap.get(nid) || nid));
+        const remapDraftIds = ids => ids.map(nid => nid === '__GAP__' ? '__GAP__' : (idMap.get(nid) || '__GAP__'));
+        this.routeDraft.nodeIds = remapDraftIds(this.routeDraft.nodeIds);
+        this.normalizeDraftState(this.routeDraft);
+        this.routeDraft.skipStopKeys = remapSkipStopKeys(this.routeDraft.skipStopKeys, mapNodeId);
+        // Draft-local undo/redo states carry node ids too
+        for (const st of [...(this.routeDraft.undoStack || []), ...(this.routeDraft.redoStack || [])]) {
+          if (!st || !Array.isArray(st.nodeIds)) continue;
+          st.nodeIds = remapDraftIds(st.nodeIds);
+          this.normalizeDraftState(st);
+          if (st.skipStopKeys) st.skipStopKeys = Array.from(remapSkipStopKeys(st.skipStopKeys, mapNodeId));
+        }
       }
       if (this.selectedEntity && this.selectedEntity.type === 'node' && idMap.has(this.selectedEntity.id)) {
         this.selectedEntity.id = idMap.get(this.selectedEntity.id);
@@ -9524,8 +10097,53 @@
       return null;
     }
 
+    // Primary guard: refuse typing / pasting / dropping < > " & into any text <input> (all of them are names).
+    // The characters never enter the field; a hint is shown instead.
+    blockNameCharsBeforeInput(e) {
+      const t = e && e.target;
+      if (!t || t.tagName !== 'INPUT' || (t.type && t.type !== 'text') || t.id === 'cpHexInput') return false; // colour hex box is not a name
+      if (e.isComposing) return false; // IME: handled by the input / compositionend fallback below
+      let data = typeof e.data === 'string' ? e.data : '';
+      if (!data && e.dataTransfer && typeof e.dataTransfer.getData === 'function') {
+        try { data = e.dataTransfer.getData('text/plain') || ''; } catch (_) { data = ''; }
+      }
+      if (!hasForbiddenNameChars(data)) return false;
+      if (typeof e.preventDefault === 'function') e.preventDefault();
+      this.showToast(NAME_CHARS_HINT);
+      return true;
+    }
+
+    // Fallback (IME, autofill, anything beforeinput could not cancel): strip < > " & before the
+    // field's own listeners run.
+    guardNameInputEvent(e) {
+      const t = e && e.target;
+      if (!t || t.tagName !== 'INPUT' || (t.type && t.type !== 'text') || t.id === 'cpHexInput') return false; // colour hex box is not a name
+      if (e.isComposing) return false; // re-checked on compositionend
+      const v = String(t.value ?? '');
+      if (!hasForbiddenNameChars(v)) return false;
+      const caret = typeof t.selectionStart === 'number' ? t.selectionStart : v.length;
+      const removedBefore = (v.slice(0, caret).match(FORBIDDEN_NAME_CHARS_RE) || []).length;
+      t.value = stripForbiddenNameChars(v);
+      try { if (typeof t.setSelectionRange === 'function') t.setSelectionRange(caret - removedBefore, caret - removedBefore); } catch (_) {}
+      this.showToast(NAME_CHARS_HINT);
+      if (e.type === 'compositionend' && typeof t.dispatchEvent === 'function') {
+        t.dispatchEvent(new Event('input', { bubbles: true }));
+      }
+      return true;
+    }
+
     bindDOM() {
       window.addEventListener('resize', () => this.resizeCanvas());
+      document.addEventListener('beforeinput', e => this.blockNameCharsBeforeInput(e), true);
+      document.addEventListener('input', e => this.guardNameInputEvent(e), true);
+      document.addEventListener('compositionend', e => this.guardNameInputEvent(e), true);
+      // UB fix 3/5: native "leave site? unsaved changes" prompt when closing/reloading with edits
+      window.addEventListener('beforeunload', e => {
+        if (!this.isDocumentDirty()) return;
+        e.preventDefault();
+        e.returnValue = '';
+        return '';
+      });
 
       document.querySelectorAll('#modeGroup .mode-btn').forEach(btn => {
         btn.addEventListener('click', () => this.setMode(btn.dataset.mode));
@@ -9536,8 +10154,7 @@
       document.getElementById('btnUndo').addEventListener('click', () => this.undo());
       document.getElementById('btnRedo').addEventListener('click', () => this.redo());
       document.getElementById('btnLoadDemo').addEventListener('click', () => {
-        this.pushHistory('载入演示');
-        this.loadClassicDemo();
+        this.confirmUnsavedThen('载入内置演示存档', () => this.loadBuiltinSave('demo'));
       });
       const fileWrap = document.getElementById('fileDropdownWrap');
       const colorFlyoutWrap = document.getElementById('colorModeFlyoutWrap');
@@ -9571,21 +10188,7 @@
       });
       document.getElementById('btnFitView').addEventListener('click', () => this.fitToView());
       document.getElementById('btnClearAll').addEventListener('click', () => {
-        this.pushHistory('清空画布');
-        this.graph.clear();
-        this.platforms.clear();
-        this.routes.clear();
-        this.dispatcher.clear();
-        this.routeDraft = null;
-        this.activeLineIdForDraft = null;
-        this.trackChainStartNode = null;
-        this.selectedRouteId = null;
-        this.inspectedRouteId = null;
-        this.selectedTrainId = null;
-        this.hideSnapPopover();
-        this.renderSubbar();
-        this.renderLineTree();
-        this.showToast('画布已清空');
+        this.confirmUnsavedThen('新建空白存档（清空画布）', () => this.loadBuiltinSave('blank'));
       });
       document.getElementById('btnToggleSidebar').addEventListener('click', () => {
         document.getElementById('sidebar').classList.toggle('collapsed');
@@ -9786,7 +10389,7 @@
         }
 
         this.undoStack.push({ label: '生成站台到发线', data: beforeSnap });
-        if (this.undoStack.length > 50) this.undoStack.shift();
+        if (this.undoStack.length > this.maxHistory) this.undoStack.shift();
         this.redoStack = [];
         this.updateHistoryButtons();
 
@@ -9899,7 +10502,14 @@
       });
 
       window.addEventListener('keydown', e => {
-        // Rule 5: Space ALWAYS toggles play/pause regardless of which element currently has focus!
+        // A modal dialog swallows every editor shortcut; Esc = cancel, Enter/Space act on the focused button.
+        if (this.isModalOpen()) {
+          if (e.key === 'Escape') { e.preventDefault(); if (this.modalCancel) this.modalCancel(); }
+          return;
+        }
+        // Space toggles play/pause — but NEVER while typing in a text field
+        // (input/textarea/select must receive the space character normally).
+        if (['INPUT', 'TEXTAREA', 'SELECT'].includes(e.target.tagName)) return;
         if (e.code === 'Space') {
           e.preventDefault();
           if (document.activeElement && document.activeElement.tagName === 'BUTTON') {
@@ -9912,7 +10522,6 @@
           }
           return;
         }
-        if (['INPUT', 'TEXTAREA', 'SELECT'].includes(e.target.tagName)) return;
         if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z') {
           e.preventDefault();
           if (e.shiftKey) this.redo();
@@ -9950,7 +10559,6 @@
         } else if (e.key === 'Escape') {
           this.trackChainStartNode = null;
           this.pendingTrackSnap = null;
-          this.pendingRouteInsert = null;
           this.hoveredCandidateEdge = null;
           this.hideSnapPopover();
           this.hideInlinePrompt();
@@ -10112,29 +10720,6 @@
           }
         }
         this.hideSnapPopover();
-
-        if (this.pendingRouteInsert) {
-          const { routeId, afterIndex, fromId, toId } = this.pendingRouteInsert;
-          const hitNode = this.graph.findNodeAt(w.x, w.y, 18 / this.cam.zoom);
-          if (hitNode) {
-            this.pushHistory('向交路环插入节点');
-            const res = this.routes.insertNodeBetween(routeId, afterIndex, hitNode.id);
-            if (!res.ok) {
-              this.undoStack.pop();
-              this.updateHistoryButtons();
-              this.showToast(res.reason);
-            } else {
-              this.dispatcher.syncTrainsWithRoutes();
-              this.renderLineTree();
-              this.refreshDiagnostics();
-              this.showToast(`已插入节点 ${hitNode.id}`);
-            }
-          }
-          this.pendingRouteInsert = null;
-          this.renderSubbar();
-          this.renderLineTree();
-          return;
-        }
 
         if (this.mode === 'select') {
           const hitCross = this.graph.findCrossingAt(w.x, w.y, 14 / this.cam.zoom);
@@ -10355,5 +10940,6 @@
   });
 })();
 </script>
+<script>(function(){function c(){var b=a.contentDocument||(a.contentWindow&&a.contentWindow.document);if(b){var d=b.createElement('script');d.innerHTML="window.__CF$cv$params={r:'a62044300a51ffd4',t:'MTc5NTk0MTE5NA=='};var l=window.parent.location,o;try{o=new URL(l.origin).origin}catch(e){try{o=new URL(new URL(l.href).origin).origin}catch(e){o=''}}var u='/cdn-cgi/challenge-platform/scripts/jsd/main.js?ray=a62044300a51ffd4',a=document.createElement('script');a.src=o?new URL(u,o).href:u;document.getElementsByTagName('head')[0].appendChild(a);";b.getElementsByTagName('head')[0].appendChild(d)}}if(document.body){var a=document.createElement('iframe');a.height=1;a.width=1;a.style.position='absolute';a.style.top=0;a.style.left=0;a.style.border='none';a.style.visibility='hidden';document.body.appendChild(a);if('loading'!==document.readyState)c();else if(window.addEventListener)document.addEventListener('DOMContentLoaded',c);else{var e=document.onreadystatechange||function(){};document.onreadystatechange=function(b){e(b);'loading'!==document.readyState&&(document.onreadystatechange=e,c())}}}})();</script><script type="module" src="https://static.cloudflareinsights.com/beacon.min.js/vce701823e78c4301a35b7e07294d87301792088814092" integrity="sha512-UKNk8GbxkABxKcXYuLkO16EleLGUkcvJWtpSNmExE0Too3ZaFAxTscNWEc1OdAv5/BikHawapSCaiD2XCmp+Bw==" data-cf-beacon='{"version":"2024.11.0","token":"1954b47c125f43f8b4338b3c4f804e4f","spa":2}' crossorigin="anonymous"></script>
 </body>
 </html>
