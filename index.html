@@ -1143,7 +1143,7 @@
               <button class="drop-item" data-color-opt="off">隐藏线路颜色</button>
             </div>
           </div>
-          <button class="hud-pill toggle-pill active" id="btnToggleBlocks" title="显示/隐藏移动闭塞分区">闭塞</button>
+          <button class="hud-pill toggle-pill active" id="btnToggleBlocks" title="显示/隐藏 CBTC 信息：每列车的移动授权 MA（绿=自由 / 黄=受限 / 红=紧急制动）、授权终点 EoA 与道岔锁闭状态">CBTC</button>
           <div class="hud-pill" id="hudZoom">100%</div>
         </div>
 
@@ -1225,13 +1225,8 @@
       <div class="side-block" id="simMetricsBlock">
         <div class="sim-metrics" style="margin-top:0;">
           <span>车 <strong id="statTrains">0</strong></span>
-          <span>闭塞 <strong id="statBlocks">0</strong></span>
+          <span title="ATP 紧急制动触发次数（自仿真开始）">紧急制动 <strong id="statBlocks">0</strong></span>
           <span>等待 <strong id="statWaiting">0</strong></span>
-        </div>
-        <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;margin-top:6px;font-size:11px;color:var(--text-muted);">
-          <span>闭塞距离</span>
-          <input type="range" id="blockDistSlider" min="15" max="260" step="5" value="60" style="flex:1;accent-color:var(--accent);cursor:pointer;">
-          <strong id="blockDistVal" style="color:var(--text-main);min-width:34px;text-align:right;">60m</strong>
         </div>
       </div>
 
@@ -3274,6 +3269,64 @@
   // =========================================================================
   // 3. MetroLine, Route & RouteManager (Line -> Subordinate Routes Hierarchy)
   // =========================================================================
+  // Simulation units: positions in px (shown as m), speeds in px/s, shown as km/h = px/s × 0.85.
+  // Line acceleration is entered in m/s² consistent with that speed display (km/h ÷ 3.6 per second), so
+  // "0 → line speed" time = (speedKmh / 3.6) / accelMps2 is exactly the simulated time.
+  const SPEED_KMH_PER_PXPS = 0.85;
+  // Physical clearance of the body-proximity test (_conflictAtDist): a point closer than this to another
+  // train's body is a conflict. The conflict boundary found this way is the CBTC supervised location.
+  const BODY_CLEARANCE = 13;
+  // ---- CBTC moving block (GoA4, brick-wall) ------------------------------------------------------------
+  // For every train the zone controller computes, from the first obstacle on its path (rear of the train
+  // ahead incl. clearance, a switch / route locked for another train, an opposing train, another train's
+  // locked route ahead …):
+  //   SvL (supervised location) = that conflict boundary — must never be passed,
+  //   EoA (end of authority)    = SvL − CBTC_SAFETY_MARGIN — the movement authority (MA) ends here.
+  // Brick wall: the obstacle is assumed able to stop dead at any moment, so a follower always keeps its own
+  // full braking distance + the margin. ATO (driverless) drives on the service curve of the train's own
+  // line acceleration a to stop at EoA. ATP supervises SvL with the guaranteed emergency brake rate
+  // GEBR = CBTC_EB_FACTOR·a and the EB reaction time: if  v·t_r + v²/(2·GEBR) > distance to SvL  it trips
+  // the emergency brake, which then brakes at GEBR to a standstill. With the margin, ATO operation stays
+  // below that curve, so EB only trips when an obstacle appears inside the braking distance.
+  const CBTC_SAFETY_MARGIN = 15;
+  // A train never ends its MA (stops) within this distance BEFORE a switch it is approaching: the other
+  // branches of the switch are still within the body clearance there (fouling point / 警冲标).
+  const CBTC_FOULING_R = 25; // fouling point: an EoA at a fixed obstacle stays this far before a switch ahead.
+  // 25 m (was 22): a train held there is 25·sin45° ≈ 17.7 m from the other leg, i.e. 4.7 m outside the 13 m body
+  // clearance. When a locked route / train then passes on the other leg, that clearance boundary lies 6 m
+  // ahead of where the service brake stops us — enough that the ATP EB curve (0.1 s reaction + GEBR) never
+  // reaches it, for every a ≤ 30 m/s² (needs > 0.025·a ≈ 3.2 m; 22 m left only 3.1 m → EB at a = 30).
+  const CBTC_EB_FACTOR = 1.25;
+  const ATP_REACTION_S = 0.1;
+  // Extra clearance (m) of a locked route against other trains' locked routes. Was 8 (point-sampled paths);
+  // the paths are compared segment-to-segment now, so 1 m is enough. 8 m made a train held at the fouling
+  // point (22 m before a switch, 0.707 × 22 ≈ 15.6 m from the other leg) cut the MA of trains running
+  // through that switch on and off every frame (13 + 8 = 21 m > 15.6 m).
+  const RES_PAD = 1;
+  const RES_TIP_GAP = 3; // m, see _reservePathAhead
+  // Is (px,py) closer than √R2 to segment a→b (b may be undefined → point a)? Returns the nearer end
+  // point (carries edgeId / tangent) or null. RB = √R2 + 1 for the cheap bounding pre-test.
+  function segNearest(px, py, a, b, R2, RB) {
+    if (!b) {
+      const dx = px - a.x, dy = py - a.y;
+      return (dx * dx + dy * dy < R2) ? a : null;
+    }
+    if ((px < a.x - RB && px < b.x - RB) || (px > a.x + RB && px > b.x + RB) ||
+        (py < a.y - RB && py < b.y - RB) || (py > a.y + RB && py > b.y + RB)) return null;
+    const ex = b.x - a.x, ey = b.y - a.y;
+    const L2 = ex * ex + ey * ey;
+    let t = L2 > 1e-9 ? ((px - a.x) * ex + (py - a.y) * ey) / L2 : 0;
+    if (t < 0) t = 0; else if (t > 1) t = 1;
+    const dx = px - (a.x + ex * t), dy = py - (a.y + ey * t);
+    if (dx * dx + dy * dy >= R2) return null;
+    return t <= 0.5 ? a : b;
+  }
+  const DEFAULT_LINE_ACCEL_MPS2 = 17; // = 72 px/s², the previous built-in acceleration
+  const LINE_ACCEL_MIN_MPS2 = 0.5;
+  const LINE_ACCEL_MAX_MPS2 = 30;
+  const accelMps2ToPx = a => (a * 3.6) / SPEED_KMH_PER_PXPS;
+  const lineAccelTimeSec = (speedKmh, accelMps2) => (speedKmh / 3.6) / accelMps2;
+
   class MetroLine {
     constructor(id, name, color, opts = {}) {
       this.id = id;
@@ -3283,6 +3336,8 @@
       this.speedKmh = typeof opts.speedKmh === 'number' ? opts.speedKmh : 80;
       this.dwellSec = typeof opts.dwellSec === 'number' ? opts.dwellSec : 1.8;
       this.turnbackSec = typeof opts.turnbackSec === 'number' ? opts.turnbackSec : 2.5;
+      // |acceleration| = |deceleration| of every train of this line, m/s²
+      this.accelMps2 = typeof opts.accelMps2 === 'number' ? opts.accelMps2 : DEFAULT_LINE_ACCEL_MPS2;
     }
   }
 
@@ -3336,6 +3391,8 @@
       this.stationStops = [];
       this.turnbackPoints = [];
       this.turnbackStubEdgeIds = new Set();
+      this.turnbackRunLen = 0;
+      this.turnbackRuns = []; // [Set(edgeId)] per turnback (not for a pure shuttle)
       this.invalidUturns = []; // { nodeIndex, nodeId, reason, angleDeg }
       this.shortPlatformError = null;
       this.brokenReason = null;
@@ -3483,17 +3540,28 @@
         const prevStepEdge = stepEdges[(i - 1 + m) % m];
         if (this.turnbackIndices.has(i)) {
           let sharedBack = 0;
+          const runEdges = [];
+          let wholeRoute = true; // pure single-track shuttle: in and out over the same track everywhere
           for (let k = 0; k < m; k++) {
             const backEdge = stepEdges[(i - 1 - k + m * 2) % m];
             const fwdEdge = stepEdges[(i + k) % m];
             if (backEdge.id === fwdEdge.id) {
               sharedBack += backEdge.length;
-              // Mark immediate dead-end stub edge(s) within 1 train-length of turnback end
-              if (sharedBack <= this.trainLength + 90) {
-                this.turnbackStubEdgeIds.add(backEdge.id);
-              }
-            } else break;
+              runEdges.push(backEdge);
+            } else { wholeRoute = false; break; }
           }
+          // The turnback run = the WHOLE stretch the train uses in both directions (dead-end track + any
+          // single-track approach). It is admitted exclusively (折返优先), because a second train inside it
+          // would block the first one's only way back out. A pure shuttle (every edge shared) keeps the old
+          // 1-train-length stub: its deadlock with ≥ 2 trains is inherent (no passing place).
+          let runLen = 0;
+          for (const be of runEdges) {
+            runLen += be.length;
+            if (wholeRoute && runLen > this.trainLength + 90) break;
+            this.turnbackStubEdgeIds.add(be.id);
+          }
+          this.turnbackRunLen = Math.max(this.turnbackRunLen || 0, wholeRoute ? this.trainLength + 90 : runLen);
+          if (!wholeRoute && runEdges.length) this.turnbackRuns.push(new Set(runEdges.map(be => be.id)));
           const isStationTurnback = !!(prevStepEdge && prevStepEdge.isStationTrack && edge.id === prevStepEdge.id);
           this.turnbackPoints.push({
             s: cursorS,
@@ -3746,19 +3814,68 @@
       this.simTime = 0;
       this.running = true;
       this.speedMultiplier = 1;
-      this.blockDistance = 60;
+      // Junction reservations (interlocking): a moving train reserves the switches inside its service
+      // braking distance, so another train cannot take such a switch right in front of it (which would
+      // force an emergency brake). nodeId -> trainId; validated against train.reservedNodes on read.
+      this.nodeReservedBy = new Map();
     }
 
     clear() {
       this.trains.clear();
       this.nextTrainId = 1;
       this.simTime = 0;
+      this.emergencyBrakeCount = 0;
+      this.nodeReservedBy.clear();
       for (const e of this.graph.edges.values()) e.lockedBy = null;
       for (const n of this.graph.nodes.values()) n.lockedBy = null;
     }
 
     // Find the loop coordinate s on `route` that maximizes the minimum distance
     // to all existing trains currently running on the same line (route.lineId).
+    // Edge ids a train with its head at `s` on `route` would cover.
+    _bodyEdgesAt(route, s, ahead = 0) {
+      const out = new Set();
+      const len = route.trainLength || 120;
+      for (let k = -ahead; k <= len; k += 5) {
+        const p = route.sampleAt(s - Math.min(k, len));
+        if (p && p.edgeId) out.add(p.edgeId);
+      }
+      return out;
+    }
+
+    // Spawn rule: never put a train into a turnback run (dead-end track + its single-track approach) that
+    // already holds another train, nor in front of its throat (body + fouling distance ahead) — the two
+    // could never get out again. Footprint = body + CBTC_FOULING_R + 10 m ahead, for both trains.
+    // Shuttles have no runs.
+    _runsTouched(route, s) {
+      const mine = this._bodyEdgesAt(route, s, CBTC_FOULING_R + 10);
+      const runs = [];
+      for (const r of this.routeManager.routes.values()) {
+        for (const R of (r.turnbackRuns || [])) if (!runs.includes(R) && [...mine].some(e => R.has(e))) runs.push(R);
+      }
+      return runs;
+    }
+    // Set of run edge-ids touched by the existing trains (computed once per placement pass).
+    _occupiedRunEdges() {
+      const occ = new Set();
+      let any = false;
+      for (const r of this.routeManager.routes.values()) if (r.turnbackRuns && r.turnbackRuns.length) { any = true; break; }
+      if (!any) return occ;
+      for (const t of this.trains.values()) {
+        const r = this.routeManager.routes.get(t.routeId);
+        if (!r) continue;
+        for (const R of this._runsTouched(r, t.headS)) for (const e of R) occ.add(e);
+      }
+      return occ;
+    }
+    _spawnRunConflict(route, s, occ = null) {
+      const runs = this._runsTouched(route, s);
+      if (!runs.length) return false;
+      if (!occ) occ = this._occupiedRunEdges();
+      for (const R of runs) for (const e of R) if (occ.has(e)) return true;
+      return false;
+    }
+
     findBestSpawnS(route) {
       const L = route.totalLength;
       if (L < 10) return 0;
@@ -3779,6 +3896,7 @@
       }
 
       const samples = Math.min(240, Math.max(48, Math.ceil(L / 20)));
+      const runOcc = this._occupiedRunEdges();
       let bestS = 0;
       let bestMinDist = -1;
 
@@ -3787,6 +3905,7 @@
         const candHead = route.sampleAt(candS);
         const candMid = route.sampleAt(candS - route.trainLength * 0.5);
         if (!candHead) continue;
+        if (this._spawnRunConflict(route, candS, runOcc)) continue;
 
         let minD = Infinity;
         for (const item of otherTrains) {
@@ -3890,6 +4009,7 @@
         if (p.need <= 0) active.splice(bi, 1);
       }
       for (const p of active) overflow.push(p); // only if the guard tripped
+      const runOcc = overflow.some(p => p.need > 0) ? this._occupiedRunEdges() : null;
       for (const p of overflow) {
         if (p.need <= 0) continue;
         const L = p.route.totalLength;
@@ -3907,7 +4027,14 @@
           for (let k = 1; k < gaps.length; k++) if (gaps[k][1] > gaps[gi][1]) gi = k;
           const [g0, gl] = gaps[gi];
           const half = gl / 2;
-          this._spawnTrainAt(p.route, p.route.wrapS(g0 + half), false);
+          // keep out of an occupied turnback run: slide back within the gap (first free spot wins)
+          let at = g0 + half;
+          for (let back = 0; back < half; back += 10) {
+            if (!this._spawnRunConflict(p.route, p.route.wrapS(g0 + half - back), runOcc)) { at = g0 + half - back; break; }
+            if (!this._spawnRunConflict(p.route, p.route.wrapS(g0 + half + back), runOcc)) { at = g0 + half + back; break; }
+          }
+          this._spawnTrainAt(p.route, p.route.wrapS(at), false);
+          for (const R of this._runsTouched(p.route, p.route.wrapS(at))) for (const e of R) runOcc.add(e);
           gaps[gi] = [g0, half];
           gaps.push([g0 + half, half]);
           p.have++; p.need--;
@@ -4106,21 +4233,180 @@
       return d;
     }
 
-    // Moving-Block Distance Signaling: enforces exact `blockDistance` across ALL trains (same-route & co-running!),
-    // plus switch exclusivity & opposing single-track protection.
-    canReserveAhead(train, route, lookaheadDist, opts = {}) {
-      const steps = Math.max(4, Math.ceil(lookaheadDist / 12));
-      for (let i = 1; i <= steps; i++) {
-        const d = (lookaheadDist * i) / steps;
+    // CBTC obstacle detection across ALL trains (same route & co-running), plus switch / route locking
+    // (interlocking) and opposing single-track protection.
+    _reservationOwner(nodeId) {
+      const owner = this.nodeReservedBy.get(nodeId);
+      if (!owner) return null;
+      const t = this.trains.get(owner);
+      if (t && t.reservedNodes && t.reservedNodes.has(nodeId)) return owner;
+      this.nodeReservedBy.delete(nodeId); // stale (train removed / reservation dropped)
+      return null;
+    }
+
+    _releaseReservations(train) {
+      if (!train.reservedNodes) return;
+      for (const nid of train.reservedNodes) {
+        if (this.nodeReservedBy.get(nid) === train.id) this.nodeReservedBy.delete(nid);
+      }
+      train.reservedNodes.clear();
+      train.resPath = null;
+      train.needPath = null;
+      train.resEdges = null;
+      train.resTrunc = false;
+    }
+
+
+    // Path reservation (interlocking) for the stretch a train needs to stop with its service brake.
+    // Another train may not move onto / right beside that stretch, so a conflict can never appear inside
+    // a moving train's braking distance (which would force an emergency brake). The reservation stops at
+    // the first point that already conflicts (another train's body, lock or reservation), so two
+    // reservations never overlap; a stopped train reserves nothing, so this adds no new deadlock.
+    _reservePathAhead(train, route, dist, stopDist = 0) {
+      this._releaseReservations(train);
+      if (!train.reservedNodes) train.reservedNodes = new Set();
+      train.resPath = null;
+      train.needPath = null;
+      if (!(dist > 0)) return;
+      const steps = Math.max(1, Math.ceil(dist / 10));
+      const pts = [];
+      let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+      let i = 0;
+      train._stopDist = stopDist;
+      for (; i <= steps; i++) {
+        const d = (dist * i) / steps;
+        const hit = i > 0 ? this._conflictAtDist(train, route, d, RES_PAD) : null;
+        if (hit) {
+          // The locked route ends here (exact boundary, so the MA limit derived from it does not jump
+          // with the 10 m grid): CBTC grants movement authority only up to the end of the locked route.
+          let lo = (dist * (i - 1)) / steps, hi = d, why = hit;
+          for (let k = 0; k < 8; k++) {
+            const mid = (lo + hi) / 2;
+            const h = this._conflictAtDist(train, route, mid, RES_PAD);
+            if (h) { hi = mid; why = h; } else lo = mid;
+          }
+          // Hysteresis: end the locked route RES_TIP_GAP before the exact boundary. Otherwise our tip sits
+          // exactly at the clearance radius of the other path and, when that train re-locks next frame
+          // (re-sampled path, sub-metre differences), it sees our tip inside / outside alternately — both
+          // MAs then jump back and forth every frame.
+          if (/^进路/.test(why)) lo = Math.max(0, lo - RES_TIP_GAP);
+          const tp = route.sampleAt(train.headS + lo);
+          if (tp && lo > (pts.length ? pts[pts.length - 1].s : 0) + 0.5) {
+            pts.push({ x: tp.x, y: tp.y, edgeId: tp.edgeId, s: lo });
+            if (!train.resEdges) train.resEdges = new Map();
+            if (!train.resEdges.has(tp.edgeId)) train.resEdges.set(tp.edgeId, { tx: tp.tx, ty: tp.ty });
+            if (tp.x < minX) minX = tp.x; if (tp.x > maxX) maxX = tp.x;
+            if (tp.y < minY) minY = tp.y; if (tp.y > maxY) maxY = tp.y;
+          }
+          train.resTrunc = true;
+          train.resTipAbs = route.wrapS(train.headS + lo);
+          train.resWhy = why;
+          break;
+        }
         const pt = route.sampleAt(train.headS + d);
-        if (!pt) continue;
+        if (!pt) break;
+        if (pt.junctionNodeId && !train.reservedNodes.has(pt.junctionNodeId)) {
+          this.nodeReservedBy.set(pt.junctionNodeId, train.id);
+          train.reservedNodes.add(pt.junctionNodeId);
+        }
+        pts.push({ x: pt.x, y: pt.y, edgeId: pt.edgeId, s: d });
+        if (!train.resEdges) train.resEdges = new Map();
+        if (!train.resEdges.has(pt.edgeId)) train.resEdges.set(pt.edgeId, { tx: pt.tx, ty: pt.ty });
+        if (pt.x < minX) minX = pt.x; if (pt.x > maxX) maxX = pt.x;
+        if (pt.y < minY) minY = pt.y; if (pt.y > maxY) maxY = pt.y;
+      }
+      if (pts.length) train.resPath = { pts, minX, minY, maxX, maxY };
+      // The stretch this train still NEEDS beyond a truncated reservation — its whole braking path, also
+      // through / past a leader it follows with relative braking (that leader keeps moving). Another train
+      // about to reserve a point of it yields when this train could no longer stop before that point but
+      // the other one still can (see _conflictAtDist section 4b) — otherwise a train pulling out at a merge
+      // could claim the track right behind our leader, in front of us.
+      if (i <= steps) {
+        const need = pts.slice();
+        let nx0 = minX, ny0 = minY, nx1 = maxX, ny1 = maxY;
+        for (; i <= steps; i++) {
+          const d = (dist * i) / steps;
+          const pt = route.sampleAt(train.headS + d);
+          if (!pt) break;
+          need.push({ x: pt.x, y: pt.y, edgeId: pt.edgeId, s: d });
+          if (pt.x < nx0) nx0 = pt.x; if (pt.x > nx1) nx1 = pt.x;
+          if (pt.y < ny0) ny0 = pt.y; if (pt.y > ny1) ny1 = pt.y;
+        }
+        if (need.length > pts.length) train.needPath = { pts: need, minX: nx0, minY: ny0, maxX: nx1, maxY: ny1 };
+      }
+      this._hitInfo = null;
+    }
+
+    // Can a point on edge e1 and a point on edge e2 interact at all? Only along the SAME track topology:
+    // same edge, edges meeting at a node (switch / merge / consecutive edges), edges joined by one short
+    // edge (crossover / throat, < 2 × the widest clearance), or edges with a crossing record (a level
+    // crossing; grade-separated ones are filtered by _gradeSeparated). Parallel tracks that merely run
+    // close beside each other (e.g. 20 m apart, 14 m on a diagonal) never limit each other — the
+    // clearance circle used to reach across to the neighbouring track and cut the MA short.
+    _edgesInteract(e1, e2) {
+      if (!e1 || !e2 || e1 === e2) return true;
+      const key = e1 < e2 ? e1 + '|' + e2 : e2 + '|' + e1;
+      let c = this._interactCache;
+      if (!c || this._interactCacheEdges !== this.graph.edges.size) {
+        c = this._interactCache = new Map();
+        this._interactCacheEdges = this.graph.edges.size;
+      }
+      const hit = c.get(key);
+      if (hit !== undefined) return hit;
+      let res = false;
+      const A = this.graph.edges.get(e1), B = this.graph.edges.get(e2);
+      if (!A || !B) res = true; // unknown → be safe
+      else if (A.from === B.from || A.from === B.to || A.to === B.from || A.to === B.to) res = true;
+      else if (this.graph.getCrossingBetween(e1, e2)) res = true;
+      else {
+        const SHORT = 2 * (BODY_CLEARANCE + 8) + 2;
+        const bn = new Set([B.from, B.to]);
+        for (const n of [A.from, A.to]) {
+          for (const m of this.graph.getIncidentEdges(n)) {
+            const me = typeof m === 'string' ? this.graph.edges.get(m) : m;
+            if (!me || me.id === e1 || me.id === e2 || !(me.length < SHORT)) continue;
+            const other = me.from === n ? me.to : me.from;
+            if (bn.has(other)) { res = true; break; }
+          }
+          if (res) break;
+        }
+      }
+      c.set(key, res);
+      return res;
+    }
+    // either end-edge of a sampled polyline segment j→j+1 interacts with our edge
+    _segInteracts(eid, arr, j) {
+      if (this._edgesInteract(eid, arr[j].edgeId)) return true;
+      const nx = arr[j + 1];
+      return !!(nx && nx.edgeId !== arr[j].edgeId && this._edgesInteract(eid, nx.edgeId));
+    }
+
+    // Conflict test for ONE point `d` ahead of the train's nose (checks 1–4 of canReserveAhead).
+    // `pad` widens the clearance against other trains' reservations (used when reserving).
+    _conflictAtDist(train, route, d, pad = 0, trainsOnly = false) {
+        // pad widens only the test against other RESERVATIONS (both sides are sampled → buffer). Bodies
+        // always use the real clearance: a train standing 13–21 m beside our path (e.g. waiting for us at
+        // a merge) must not cut our reservation short, or it would see the merge free and pull out.
+        const R = BODY_CLEARANCE, R2 = R * R, RB = R + 1;
+        const RR = BODY_CLEARANCE + pad, RR2 = RR * RR, RRB = RR + 1;
+        this._hitInfo = null;
+        const pt = route.sampleAt(train.headS + d);
+        if (!pt) return null;
+        if (!trainsOnly) {
 
         // 1. Junction / Switch (degree >= 3) exclusive lock
         if (pt.junctionNodeId) {
           const node = this.graph.nodes.get(pt.junctionNodeId);
           if (node && node.lockedBy && node.lockedBy !== train.id) {
-            return { ok: false, blockedEdgeId: `道岔 ${node.id}`, blockedDist: d };
+            // A train running ahead of us on OUR path through this switch (its tail is on our path just
+            // ahead) is a leader, not a switch conflict: the body check below keeps the block distance to
+            // it (with relative braking). Otherwise the switch lock (which covers the whole curve) would
+            // appear before its tail and stop us like a fixed signal.
+            const holder = this.trains.get(node.lockedBy);
+            if (!(holder && this._tailOnPathAhead(train, route, d, holder, 80))) return `道岔 ${node.id}`;
           }
+          const resOwner = this._reservationOwner(pt.junctionNodeId);
+          if (resOwner && resOwner !== train.id) return `道岔 ${pt.junctionNodeId}（已被 ${resOwner} 预留）`;
         }
 
         // 2. Opposing-direction single-track conflict check on the edge ahead
@@ -4130,38 +4416,259 @@
             if (occ.trainId === train.id) continue;
             const dirDot = pt.tx * occ.tx + pt.ty * occ.ty;
             if (dirDot < -0.45) {
-              return { ok: false, blockedEdgeId: `对向 ${edge.id}`, blockedDist: d };
+              return `对向 ${edge.id}`;
             }
           }
+        }
+        // … and the whole single-track edge is locked against us while an opposing train's locked route
+        // (its braking path) already enters it: never run into a single-track section from both ends.
+        for (const other of this.trains.values()) {
+          if (other.id === train.id || !other.resEdges) continue;
+          const re = other.resEdges.get(pt.edgeId);
+          if (re && pt.tx * re.tx + pt.ty * re.ty < -0.45) return `对向 ${pt.edgeId}`;
+        }
+
         }
 
         // 3. Fast AABB-pruned moving-block check against nearby trains' physical bodies:
         for (const other of this.trains.values()) {
           if (other.id === train.id || !other.bodyPoints) continue;
-          if (pt.x < other.minX - 15 || pt.x > other.maxX + 15 || pt.y < other.minY - 15 || pt.y > other.maxY + 15) continue;
+          if (pt.x < other.minX - RB - 1 || pt.x > other.maxX + RB + 1 || pt.y < other.minY - RB - 1 || pt.y > other.maxY + RB + 1) continue;
           const bps = other.bodyPoints;
           for (let j = 0; j < bps.length; j++) {
-            const bp = bps[j];
-            const dxB = pt.x - bp.x;
-            if (dxB > 14 || dxB < -14) continue;
-            const dyB = pt.y - bp.y;
-            if (dyB > 14 || dyB < -14) continue;
-            if (dxB * dxB + dyB * dyB < 169) {
+            // distance to the body polyline SEGMENT j→j+1 (not just its sample points, which are up to
+            // 16 m apart: the boundary would jitter by several metres as the samples slide along)
+            const bp = segNearest(pt.x, pt.y, bps[j], bps[j + 1], R2, RB);
+            if (bp) {
+              if (!this._segInteracts(pt.edgeId, bps, j)) continue; // neighbouring track, not ours
               if (pt.edgeId !== bp.edgeId) {
+                if (this._gradeSeparated(train, route, d, pt, bps, j, 1, R)) continue;
                 const cross = this.graph.getCrossingBetween(pt.edgeId, bp.edgeId);
-                if (cross && (cross.type === 'overpass' || cross.type === 'underpass')) continue;
-                return { ok: false, blockedEdgeId: cross ? `平面相交 ${cross.id}` : `前车 ${other.id}`, blockedDist: d };
+                if (cross) return `平面相交 ${cross.id}`;
               }
-              return { ok: false, blockedEdgeId: `前车 ${other.id}`, blockedDist: d };
+              // Remember who it is and how its body is oriented relative to our path here: a train moving
+              // the same way (dot > 0) is a LEADER and keeps moving, see relative braking in stepOnce.
+              this._hitInfo = { other, dot: pt.tx * bp.tx + pt.ty * bp.ty };
+              return `前车 ${other.id}`;
+            }
+          }
+        }
+
+        // 4. Another moving train's reserved braking path (see _reservePathAhead)
+        if (!trainsOnly) for (const other of this.trains.values()) {
+          const rp = other.resPath;
+          if (!rp || other.id === train.id) continue;
+          if (pt.x < rp.minX - RRB - 1 || pt.x > rp.maxX + RRB + 1 || pt.y < rp.minY - RRB - 1 || pt.y > rp.maxY + RRB + 1) continue;
+          for (let j = 0; j < rp.pts.length; j++) {
+            const q = segNearest(pt.x, pt.y, rp.pts[j], rp.pts[j + 1], RR2, RRB);
+            if (!q) continue;
+            if (!this._segInteracts(pt.edgeId, rp.pts, j)) continue;
+            if (pt.edgeId !== q.edgeId && this._gradeSeparated(train, route, d, pt, rp.pts, j, 2, RR)) continue;
+            if (this._reservationPriority(train, d, other, q.s)) break; // we keep this point; it yields next
+            return `进路 ${other.id}`;
+          }
+        }
+
+        // 4b. While RESERVING (pad > 0) or standing: yield a point another moving train still needs (its reservation was
+        // cut short before it) when that train could no longer stop a block distance before the point with
+        // its service brake but we still can. If neither can, first come keeps it (one brakes, not both).
+        // A STANDING train applies the same rule before pulling out (canReserveAhead, pad 0): it does not
+        // start into the path of a train approaching a merge / crossing that could no longer stop for it.
+        const vS = train.speed || 0;
+        if (!trainsOnly && (pad > 0 || vS < 0.5)) {
+          const aS = train.accel || 1;
+          const ourStop = (vS * vS) / (2 * aS);
+          if (vS < 0.5 || d - CBTC_SAFETY_MARGIN >= ourStop) for (const other of this.trains.values()) {
+            const np = other.needPath;
+            if (!np || other.id === train.id) continue;
+            if (pt.x < np.minX - RRB - 1 || pt.x > np.maxX + RRB + 1 || pt.y < np.minY - RRB - 1 || pt.y > np.maxY + RRB + 1) continue;
+            for (let j = 0; j < np.pts.length; j++) {
+              const q = segNearest(pt.x, pt.y, np.pts[j], np.pts[j + 1], RR2, RRB);
+              if (!q) continue;
+              if (!this._segInteracts(pt.edgeId, np.pts, j)) continue;
+              if (pt.edgeId !== q.edgeId && this._gradeSeparated(train, route, d, pt, np.pts, j, 2, RR)) continue;
+              // we are already ON its path ahead of it (it follows us): it only keeps the gap to us
+              if (q.s - CBTC_SAFETY_MARGIN < (other._stopDist || 0) && !this._bodyOnPath(train, np)) return `进路 ${other.id}`;
+              break;
+            }
+          }
+        }
+      return null;
+    }
+
+    // Arbitration between two locked routes that claim the same point (one of them was reserved while the
+    // other train had released its own for re-reservation — the processing order alternates the winner,
+    // which made the MA jump back and forth every frame). Stable rule, evaluated identically by both:
+    //  1. a train that could no longer stop before the point (service brake, margin) beats one that can;
+    //  2. otherwise the train nearer to the point keeps it (first come); ties → lower id.
+    // We only ever take a point from a train that can still stop CBTC_SAFETY_MARGIN before it, so the
+    // loser's shrinking MA never needs more than the service brake.
+    _reservationPriority(train, d, other, qs) {
+      if (!(qs >= 0)) return false;
+      const M = CBTC_SAFETY_MARGIN;
+      const vo = other.speed || 0, ao = other.accel || 1;
+      const otherStop = (vo * vo) / (2 * ao) + vo * 0.05;
+      if (qs - 2 * M < otherStop) return false; // it is committed: never take it
+      const vs = train.speed || 0, as = train.accel || 1;
+      const ourStop = (vs * vs) / (2 * as) + vs * 0.05;
+      if (d - 2 * M < ourStop) return true; // we are committed, it is not
+      if (d < qs - 1) return true;
+      if (d > qs + 1) return false;
+      return String(train.id) < String(other.id);
+    }
+
+    // Is any part of `train`'s body on the sampled path `np` (within the body clearance, same direction)?
+    _bodyOnPath(train, np) {
+      const bps = train.bodyPoints;
+      if (!bps || !bps.length) return false;
+      const R2 = BODY_CLEARANCE * BODY_CLEARANCE, RB = BODY_CLEARANCE + 1;
+      for (const bp of [bps[0], bps[bps.length - 1]]) {
+        if (bp.x < np.minX - RB || bp.x > np.maxX + RB || bp.y < np.minY - RB || bp.y > np.maxY + RB) continue;
+        for (let j = 0; j < np.pts.length; j++) {
+          if (segNearest(bp.x, bp.y, np.pts[j], np.pts[j + 1], R2, RB)) return true;
+        }
+      }
+      return false;
+    }
+
+    // Near an over/underpass the clearance circle can reach from the edge next to ours onto the other
+    // level's edge (and from the edge next to THEIRS onto ours, e.g. a junction just beside the bridge):
+    // compare every edge of our path within ±R against every edge of their polyline within ±k samples.
+    _gradeSeparated(train, route, d, pt, arr, j, k, R) {
+      const theirs = [];
+      for (let m = Math.max(0, j - k); m <= Math.min(arr.length - 1, j + 1 + k); m++) {
+        if (!theirs.includes(arr[m].edgeId)) theirs.push(arr[m].edgeId);
+      }
+      const ours = [pt.edgeId];
+      for (const off of [-R, R]) {
+        const q = route.sampleAt(train.headS + d + off);
+        if (q && !ours.includes(q.edgeId)) ours.push(q.edgeId);
+      }
+      for (const eo of ours) for (const et of theirs) {
+        if (eo === et) continue;
+        const c = this.graph.getCrossingBetween(eo, et);
+        if (c && (c.type === 'overpass' || c.type === 'underpass')) return true;
+      }
+      // A junction right beside a bridge: their edge starts at a node whose OTHER edges pass under / over
+      // ours close by (e.g. a train just past the switch under the bridge). Not if our edge itself meets
+      // their edge at a node (that is a real junction conflict).
+      for (const eo of ours) {
+        const EO = this.graph.edges.get(eo);
+        if (!EO) continue;
+        for (const et of theirs) {
+          const ET = this.graph.edges.get(et);
+          if (!ET || eo === et) continue;
+          if (EO.from === ET.from || EO.from === ET.to || EO.to === ET.from || EO.to === ET.to) continue;
+          for (const nid of [ET.from, ET.to]) {
+            for (const e2 of this.graph.getIncidentEdges(nid)) {
+              const id2 = e2.id || e2;
+              if (id2 === et || id2 === eo) continue;
+              const c = this.graph.getCrossingBetween(eo, id2);
+              if (c && (c.type === 'overpass' || c.type === 'underpass') &&
+                  Math.hypot((c.x ?? pt.x) - pt.x, (c.y ?? pt.y) - pt.y) < R + 40) return true;
             }
           }
         }
       }
+      return false;
+    }
+
+    // Is `other`'s tail point on our route just beyond the conflict boundary (i.e. it is a leader on our
+    // own path, not a train beside / crossing it)?
+    _tailOnPathAhead(train, route, boundaryDist, other, span = BODY_CLEARANCE + 6) {
+      const bps = other.bodyPoints;
+      if (!bps || bps.length === 0) return false;
+      const tail = bps[bps.length - 1];
+      const dx0 = tail.x - train.bodyPoints?.[0]?.x, dy0 = tail.y - train.bodyPoints?.[0]?.y;
+      if (Number.isFinite(dx0) && dx0 * dx0 + dy0 * dy0 > (boundaryDist + span + 5) ** 2) return false; // too far
+      for (let k = 0; k <= span; k += 0.5) {
+        const q = route.sampleAt(train.headS + boundaryDist + k);
+        if (!q) return false;
+        const dx = q.x - tail.x, dy = q.y - tail.y;
+        if (dx * dx + dy * dy <= 1.5 * 1.5 && q.tx * tail.tx + q.ty * tail.ty > 0.9) return true;
+      }
+      return false;
+    }
+
+    // Pull a stopping point `d` (ahead of the nose) back to just before the switch curve it lies in.
+    // If the nose is already inside that switch, `d` is kept.
+    _clearOfJunction(train, route, d) {
+      const pt = route.sampleAt(train.headS + d);
+      if (!pt || !pt.junctionNodeId) return d;
+      const nid = pt.junctionNodeId;
+      let lo = 0, hi = d;
+      const p0 = route.sampleAt(train.headS);
+      if (p0 && p0.junctionNodeId === nid) return d;
+      // the region is contiguous along the path: bisect for its start
+      for (let k = 0; k < 10; k++) {
+        const mid = (lo + hi) / 2;
+        const mp = route.sampleAt(train.headS + mid);
+        if (mp && mp.junctionNodeId === nid) hi = mid; else lo = mid;
+      }
+      return Math.max(0, lo - 1);
+    }
+
+    // Pull a stopping point `d` back so the nose stays CBTC_FOULING_R before a switch that lies ahead on
+    // our path (straight-through moves carry no switch tag, so this is by distance). If we are already
+    // closer than that, the EoA is our current position.
+    _clearOfFouling(train, route, d) {
+      const J = this._junctionList;
+      if (!J || !J.length) return d;
+      const pE = route.sampleAt(train.headS + d);
+      const nose = route.sampleAt(train.headS);
+      if (!pE || !nose) return d;
+      const R = CBTC_FOULING_R, R2 = R * R;
+      let best = d;
+      for (const n of J) {
+        const ex = n.x - pE.x, ey = n.y - pE.y;
+        if (ex * ex + ey * ey > R2) continue;
+        // is the switch on our path AHEAD of the nose? (closest approach of the path to it; a switch we have
+        // just passed has its closest approach at q = 0). If the nose is already inside R we stay where we
+        // are (EoA 0) instead of creeping on towards the switch — creeping is what fouled the diverging
+        // route of the train we were waiting for.
+        let sN = null, bestD2 = 144;
+        const q0 = Math.max(0, d - 60);
+        for (let q = q0; q <= d + R + 4; q += 1) {
+          const p = route.sampleAt(train.headS + q);
+          if (!p) break;
+          const dx = p.x - n.x, dy = p.y - n.y, d2 = dx * dx + dy * dy;
+          if (d2 < bestD2) { bestD2 = d2; sN = q; }
+        }
+        if (sN === null || (q0 === 0 && sN < 2)) continue;
+        best = Math.min(best, Math.max(0, sN - R));
+      }
+      return best;
+    }
+
+    canReserveAhead(train, route, lookaheadDist, opts = {}) {
+      const steps = Math.max(4, Math.ceil(lookaheadDist / 12));
+      let prevD = 0, first = null;
+      for (let i = 1; i <= steps; i++) {
+        const d = (lookaheadDist * i) / steps;
+        const hit = this._conflictAtDist(train, route, d, 0, !!opts.trainsOnly);
+        if (hit) {
+          // Refine the conflict boundary between the last clear sample and this one (≈0.05 m), so the
+          // braking target does not jitter with the 12 m sampling grid (a jittering boundary would make the
+          // minimal emergency deceleration jitter too).
+          let lo = prevD, hi = d, id = hit, info = this._hitInfo;
+          for (let k = 0; k < 8; k++) {
+            const mid = (lo + hi) / 2;
+            const h = this._conflictAtDist(train, route, mid, 0, !!opts.trainsOnly);
+            if (h) { hi = mid; id = h; info = this._hitInfo; } else lo = mid;
+          }
+          first = { ok: false, blockedEdgeId: id, blockedDist: hi, leader: info };
+          break;
+        }
+        prevD = d;
+      }
+      if (opts.trainsOnly) return first || { ok: true, blockedEdgeId: null, blockedDist: lookaheadDist };
 
       // 4. Turnback Priority & Throat Protection (折返出清优先):
       // If train is approaching a turnback stub that is currently occupied by another train,
       // hold BEFORE entering the throat switch so the reversing train has a 100% clear exit!
       // (Does NOT interfere with genuine single-track 2-train opposing deadlocks.)
+      // (Checked even behind a train conflict: a follower running close behind a train that is going into
+      // the stub must still hold before the throat, or it blocks that train's way back out.)
       if (!opts.skipThroatHold && route.turnbackStubEdgeIds && route.turnbackStubEdgeIds.size > 0) {
         let alreadyInStub = false;
         for (const eid of train.occupiedEdges) {
@@ -4169,7 +4676,7 @@
         }
         if (!alreadyInStub) {
           // Hold cleanly right before the throat switch leading into the occupied turnback stub (never 260m away!)
-          const throatLookahead = Math.min(Math.max(lookaheadDist + 16, 48), 96);
+          const throatLookahead = Math.max(lookaheadDist + 16, 48);
           const tSteps = Math.max(3, Math.ceil(throatLookahead / 12));
           for (let i = 1; i <= tSteps; i++) {
             const td = (throatLookahead * i) / tSteps;
@@ -4177,13 +4684,42 @@
             if (!tpt) continue;
             if (route.turnbackStubEdgeIds.has(tpt.edgeId)) {
               const stubEdge = this.graph.edges.get(tpt.edgeId);
-              if (stubEdge && stubEdge.occupants && stubEdge.occupants.some(o => o.trainId !== train.id)) {
+              // The stub is the whole run of stub edges from here on (e.g. single-track approach + dead-end
+              // platform): another train ANYWHERE in it blocks the way back out, not only on its first edge.
+              const stubRun = [];
+              for (let q = td; q <= td + Math.max(2 * (route.trainLength + 90), (route.turnbackRunLen || 0) + 40) + 20; q += 6) {
+                const sp = route.sampleAt(train.headS + q);
+                if (!sp || !route.turnbackStubEdgeIds.has(sp.edgeId)) break;
+                if (!stubRun.includes(sp.edgeId)) stubRun.push(sp.edgeId);
+              }
+              if (!stubRun.includes(tpt.edgeId)) stubRun.push(tpt.edgeId);
+              // occupied = another train's body in the run, or another train's locked route already
+              // entering it (admitted, still outside).
+              const occupiedByOther = stubRun.some(eid => {
+                const se = this.graph.edges.get(eid);
+                if (se && se.occupants && se.occupants.some(o => o.trainId !== train.id)) return true;
+                for (const o of this.trains.values()) if (o !== train && o.resEdges && o.resEdges.has(eid)) return true;
+                return false;
+              });
+              if (stubEdge && occupiedByOther) {
                 // Only apply throat-hold if the turnback stub connects to a >=3-way throat switch
                 // (so genuine 2-train deadlocks on pure single-track shuttles are NOT artificially bypassed)
                 const degA = this.graph.getIncidentEdges(stubEdge.from).length;
                 const degB = this.graph.getIncidentEdges(stubEdge.to).length;
                 if (degA >= 3 || degB >= 3) {
-                  return { ok: false, blockedEdgeId: `折返优先 ${stubEdge.id}`, blockedDist: td };
+                  // exact start of the stub edge (the coarse grid would make the hold point jump by ≤ 12 m)
+                  let lo = (throatLookahead * (i - 1)) / tSteps, hi = td;
+                  for (let k = 0; k < 8; k++) {
+                    const mid = (lo + hi) / 2;
+                    const mp = route.sampleAt(train.headS + mid);
+                    if (mp && mp.edgeId === tpt.edgeId) hi = mid; else lo = mid;
+                  }
+                  const hold = { ok: false, blockedEdgeId: `折返优先 ${stubEdge.id}`, blockedDist: hi, rule: true };
+                  if (!first) return hold;
+                  // Both apply; the caller brakes for whichever needs the earlier stop (the train behind
+                  // which we would follow may be the one about to reverse out of the stub).
+                  first.alsoHold = hold;
+                  return first;
                 }
               }
               break;
@@ -4192,7 +4728,7 @@
         }
       }
 
-      return { ok: true, blockedEdgeId: null, blockedDist: lookaheadDist };
+      return first || { ok: true, blockedEdgeId: null, blockedDist: lookaheadDist };
     }
 
     diagnoseIssues() {
@@ -4298,7 +4834,7 @@
             key: `CROWD_${route.id}`,
             level: 'warn',
             title: `配车密度过高`,
-            detail: `「${prefix}」共 ${route.trainCount} 列（总车长占全环超 75%），易引发连环闭塞拥堵`,
+            detail: `「${prefix}」共 ${route.trainCount} 列（总车长占全环超 75%），易引发连环追踪拥堵`,
             x: n0 ? n0.x : 0,
             y: n0 ? n0.y : 0
           });
@@ -4314,22 +4850,6 @@
             detail: `「${prefix}」当前路径异常（总长 ${Number.isFinite(route.totalLength) ? Math.round(route.totalLength) : 0}m），请检查重叠节点或编辑交路`,
             x: n0 ? n0.x : 0,
             y: n0 ? n0.y : 0
-          });
-        }
-      }
-
-      // 5. Live Deadlock / Prolonged Block Wait (> 10s)
-      for (const train of this.trains.values()) {
-        if (train.state === 'WAITING' && (this.simTime - train.waitSince) > 10) {
-          const route = this.routeManager.routes.get(train.routeId);
-          const pt = route ? route.sampleAt(train.headS) : null;
-          issues.push({
-            key: `DEADLOCK_${train.id}_${train.waitingForEdgeId || ''}`,
-            level: 'error',
-            title: `列车 ${train.id} 闭塞等待超时 (${Math.round(this.simTime - train.waitSince)}s)`,
-            detail: `可能发生单线对向死锁或道岔冲突，请检查 ${train.waitingForEdgeId || '前方区间'} 或减少配车`,
-            x: pt ? pt.x : 0,
-            y: pt ? pt.y : 0
           });
         }
       }
@@ -4377,6 +4897,18 @@
 
     stepOnce(dt) {
       this.simTime += dt;
+      // switches (degree ≥ 3) for the fouling-point rule (_clearOfFouling)
+      {
+        const deg = new Map();
+        for (const e of this.graph.edges.values()) {
+          deg.set(e.from, (deg.get(e.from) || 0) + 1);
+          deg.set(e.to, (deg.get(e.to) || 0) + 1);
+        }
+        const J = [];
+        for (const [nid, k] of deg) if (k >= 3) { const n = this.graph.nodes.get(nid); if (n) J.push(n); }
+        this._junctionList = J;
+      }
+      this._interactCache = null; // topology may have been edited since the last step (ids renumber)
 
       // Priority scheduling: trains currently inside/exiting a turnback stub ALWAYS get priority over incoming trains!
       const inStubMap = new Map();
@@ -4401,15 +4933,22 @@
       });
 
       for (const train of orderedTrains) {
+        // end of last step's locked route if it was cut short by a conflict (limits the MA below)
+        const lockedEnd = train.resTrunc ? { abs: train.resTipAbs, why: train.resWhy } : null;
+        this._releaseReservations(train); // re-acquired below only while moving
         const route = this.routeManager.routes.get(train.routeId);
         if (!route || route.totalLength < 10) continue;
         const line = this.routeManager.getLine(route.lineId);
         const lineSpeedPx = ((line && typeof line.speedKmh === 'number' ? line.speedKmh : 80) / 0.85);
         const lineDwell = (line && typeof line.dwellSec === 'number') ? line.dwellSec : 1.8;
         const lineTurnback = (line && typeof line.turnbackSec === 'number') ? line.turnbackSec : 2.5;
+        const lineAccelPx = accelMps2ToPx((line && typeof line.accelMps2 === 'number') ? line.accelMps2 : DEFAULT_LINE_ACCEL_MPS2);
         train.length = route.trainLength;
         train.maxSpeed = lineSpeedPx;
+        train.accel = lineAccelPx; // |acceleration| …
+        train.decel = lineAccelPx; // … = |deceleration| = the line's setting
 
+        if (train.state === 'TURNBACK' || train.state === 'DWELL') { train.maDist = 0; train.maLimited = true; train.inEmergency = false; }
         if (train.state === 'TURNBACK') {
           train.speed = 0;
           train.stateTimer -= dt;
@@ -4422,7 +4961,7 @@
               train.headS = route.wrapS(train.headS + jumpDist);
             }
             this.updateTrainLock(train, route);
-            const reserveOut = this.canReserveAhead(train, route, Math.max(24, this.blockDistance));
+            const reserveOut = this.canReserveAhead(train, route, CBTC_SAFETY_MARGIN + 12);
             if (!reserveOut.ok) {
               train.state = 'WAITING';
               train.waitSince = this.simTime;
@@ -4430,6 +4969,7 @@
             } else {
               train.state = 'RUNNING';
               train.waitingForEdgeId = null;
+              train.maLimited = false; train.maDist = CBTC_SAFETY_MARGIN + 12; // no 1-frame "limited" flash
             }
           }
           continue;
@@ -4439,10 +4979,11 @@
           train.speed = 0;
           train.stateTimer -= dt;
           if (train.stateTimer <= 0) {
-            const depClear = this.canReserveAhead(train, route, Math.max(24, this.blockDistance));
+            const depClear = this.canReserveAhead(train, route, CBTC_SAFETY_MARGIN + 12);
             if (depClear.ok) {
               train.state = 'RUNNING';
               train.waitingForEdgeId = null;
+              train.maLimited = false; train.maDist = CBTC_SAFETY_MARGIN + 12; // no 1-frame "limited" flash
             } else {
               train.state = 'WAITING';
               train.waitSince = this.simTime;
@@ -4473,45 +5014,116 @@
           }
         }
 
-        const brakeDist = (train.speed * train.speed) / (2 * train.decel);
-        const lookahead = this.blockDistance + brakeDist * 0.45;
+        // Speed control with ONE acceleration a (= the line's setting) for speeding up and braking.
+        // stopSpeed(d): highest speed from which braking at exactly a stops within d. Discrete-time form
+        // (v²/2a + v·dt/2 = d) so following it changes the speed by at most a·dt per step.
+        const a = train.accel;
+        const stopSpeed = d => (d <= 0 ? 0 : a * (-dt / 2 + Math.sqrt((dt * dt) / 4 + (2 * d) / a)));
+        const brakeDist = (train.speed * train.speed) / (2 * a) + (train.speed * dt) / 2;
+        // Zone-controller look-ahead: full service braking distance + safety margin + the largest pull-back
+        // of an EoA (switch curve ≤ ~40 m, fouling point CBTC_FOULING_R) + slack. Without the pull-back
+        // term an obstacle just beyond a switch was seen only every other frame (seen → EoA pulled back →
+        // brake → shorter look-ahead → unseen → accelerate → seen …) and the MA jumped back and forth.
+        const lookahead = CBTC_SAFETY_MARGIN + brakeDist + train.speed * dt + 12 + CBTC_FOULING_R + 40;
         // Station arrival priority: never stop halfway into a station when the path up to the platform stop mark is collision-free!
-        const approachingStation = !!(stopAction && stopAction.type === 'DWELL' && targetStopDist < lookahead && targetStopDist < 260);
+        const approachingStation = !!(stopAction && stopAction.type === 'DWELL' && targetStopDist < lookahead && targetStopDist < Math.max(260, brakeDist + 40));
         const effectiveLookahead = approachingStation ? Math.min(lookahead, Math.max(10, targetStopDist + 10)) : lookahead;
         const reserve = this.canReserveAhead(train, route, effectiveLookahead, { skipThroatHold: approachingStation });
-        train.currentBlockClearDist = reserve.blockedDist;
+        // CBTC movement authority (brick wall, see CBTC_SAFETY_MARGIN). Every obstacle gives
+        // SvL = its conflict boundary and EoA = SvL − margin; the nearest EoA is the train's MA.
+        const M = CBTC_SAFETY_MARGIN;
+        const constraints = [];
+        if (!reserve.ok) constraints.push(reserve);
+        if (reserve.alsoHold) constraints.push(reserve.alsoHold);
+        // MA never extends beyond the locked route: if the route locked ahead of us was cut short by a
+        // conflict (another train's locked route / switch / opposing section), the EoA is that end. The
+        // locked route always covers the braking distance + margin when it is set, so this needs only the
+        // service brake. (A train body is limited directly, with the margin, by the obstacle check.)
+        if (lockedEnd && !/^前车/.test(lockedEnd.why || '')) {
+          let tipDist = this.forwardDist(train.headS, lockedEnd.abs, route.totalLength);
+          if (tipDist > route.totalLength / 2) tipDist = 0; // (already passed)
+          constraints.push({ ok: false, blockedEdgeId: lockedEnd.why, blockedDist: tipDist + M, rule: true, lockedEnd: true });
+        }
+        if (approachingStation) {
+          // The station look-ahead stops 10 m past the platform mark; a train standing beyond it must still
+          // limit the MA → separate trains-only check far enough past the mark.
+          const r2 = this.canReserveAhead(train, route, targetStopDist + M + BODY_CLEARANCE + 2, { skipThroatHold: true, trainsOnly: true });
+          if (!r2.ok && (reserve.ok || r2.blockedDist < reserve.blockedDist)) constraints.push(r2);
+        }
+        const evalConstraint = r => {
+          const isTrain = /^(前车|平面相交)/.test(r.blockedEdgeId || '');
+          // Inside our own station the platform stop mark may lie just before a locked switch / route:
+          // there the MA may end 10 m before it, so the train can still reach the mark.
+          const margin = (!isTrain && approachingStation && !r.lockedEnd) ? 10 : M;
+          let eoa = r.blockedDist - margin;
+          // An MA ending at a fixed obstacle (switch / locked route / opposing single track) never ends
+          // INSIDE a switch: the train stops clear of it (fouling point), otherwise its body would lock
+          // that switch against the very train it is waiting for.
+          if (!isTrain && eoa > 0) eoa = this._clearOfJunction(train, route, eoa);
+          if (eoa > 0) eoa = this._clearOfFouling(train, route, eoa);
+          return { r, eoa, lim: stopSpeed(eoa), room: r.blockedDist - 0.5 };
+        };
+        const evals = constraints.map(evalConstraint);
+        let bind = null, hard = null;
+        for (const e of evals) {
+          if (!bind || e.lim < bind.lim) bind = e;
+          // rule holds (turnback throat hold) only limit the MA; ATP supervises real obstacles
+          if (!e.r.rule && (!hard || e.room < hard.room)) hard = e;
+        }
+        train.currentBlockClearDist = hard ? hard.r.blockedDist : (bind ? bind.r.blockedDist : reserve.blockedDist);
+        train.maDist = bind ? Math.max(0, bind.eoa) : effectiveLookahead; // for the CBTC overlay
+        train.maLimited = !!bind;
+        train.maHoldDist = Infinity; // EoA of a turnback throat hold, if any (binding or not)
+        for (const e of evals) if (/^折返优先/.test(e.r.blockedEdgeId || '')) train.maHoldDist = Math.min(train.maHoldDist, Math.max(0, e.eoa));
 
-        if (!reserve.ok) {
+        let desiredSpeed = train.maxSpeed;
+        if (stopAction) desiredSpeed = Math.min(desiredSpeed, stopSpeed(targetStopDist));
+        if (bind) {
           if (train.state !== 'WAITING') {
             train.state = 'WAITING';
             train.waitSince = this.simTime;
           }
-          train.waitingForEdgeId = reserve.blockedEdgeId;
-          train.speed = Math.max(0, train.speed - train.decel * 1.45 * dt);
-          if (train.speed > 0.5 && this.canReserveAhead(train, route, Math.max(12, this.blockDistance * 0.72)).ok) {
-            train.headS = route.wrapS(train.headS + train.speed * dt);
-          } else {
-            train.speed = 0;
-          }
-          this.updateTrainLock(train, route);
-          continue;
+          train.waitingForEdgeId = bind.r.blockedEdgeId;
+          desiredSpeed = Math.min(desiredSpeed, bind.lim); // ATO: service curve to EoA
         } else if (train.state === 'WAITING') {
           train.state = 'RUNNING';
           train.waitingForEdgeId = null;
         }
 
-        let desiredSpeed = train.maxSpeed;
-        if (stopAction && targetStopDist < 75) {
-          desiredSpeed = Math.max(14, Math.sqrt(2 * train.decel * targetStopDist));
+        // ATP: emergency brake intervention against SvL with the guaranteed EB rate. Once tripped the EB
+        // stays applied until standstill.
+        const v0 = train.speed;
+        const GEBR = a * CBTC_EB_FACTOR;
+        let emergency = !!train.inEmergency && v0 > 0;
+        if (!emergency && hard && v0 > 0 && v0 * ATP_REACTION_S + (v0 * v0) / (2 * GEBR) > hard.room) {
+          emergency = true;
+          this.emergencyBrakeCount = (this.emergencyBrakeCount || 0) + 1; // events, not steps
         }
-
-        if (train.speed < desiredSpeed) train.speed = Math.min(desiredSpeed, train.speed + train.accel * dt);
-        else train.speed = Math.max(desiredSpeed, train.speed - train.decel * dt);
+        if (emergency) {
+          let D = GEBR;
+          // Last resort only (the obstacle appeared even inside the EB distance — the interlocking /
+          // route locking is designed to prevent that): never run through the supervised location.
+          if (hard) {
+            const denom = hard.room + (v0 * dt) / 2;
+            const need = denom > 1e-6 ? (v0 * v0) / (2 * denom) : Infinity;
+            if (need > D) D = need;
+          }
+          train.emergencyDecel = D;
+          train.speed = Number.isFinite(D) ? Math.max(0, v0 - D * dt) : 0;
+        }
+        train.inEmergency = emergency && train.speed > 0;
+        if (!train.inEmergency) train.emergencyDecel = 0;
+        if (!emergency) {
+          if (train.speed < desiredSpeed) train.speed = Math.min(desiredSpeed, train.speed + a * dt);
+          else train.speed = Math.max(desiredSpeed, train.speed - a * dt);
+        }
 
         const stepDist = train.speed * dt;
         if (stopAction && stepDist >= targetStopDist && targetStopDist < 30) {
           train.headS = route.wrapS(stopAction.s);
-          train.speed = 0;
+          // Arrives with the residual (≤ a·dt on the braking curve); DWELL/TURNBACK zero it next step, so
+          // even the final stop never changes the speed by more than a·dt in one step.
+          if (emergency) train.speed = 0;
           if (stopAction.type === 'TURNBACK') {
             train.state = 'TURNBACK';
             train.stateTimer = stopAction.isStationTurnback ? Math.max(lineTurnback, lineDwell) : lineTurnback;
@@ -4538,6 +5150,19 @@
         }
 
         this.updateTrainLock(train, route);
+        if ((train.state === 'RUNNING' || train.state === 'WAITING') && train.speed > 0) {
+          const v = train.speed;
+          // route locked ahead of a moving train (interlocking): braking distance + safety margin, so the
+          // loser of a race for a merge sees the winner's locked route early enough to stop with the margin
+          let resDist = (v * v) / (2 * a) + v * dt + 12 + CBTC_SAFETY_MARGIN;
+          // … but never beyond the train's own MA + margin (the overlap up to its supervised location).
+          // Held before a turnback throat it locks nothing past its EoA: that track (and the switch area
+          // in front of the stub) must stay free for the train reversing out of the stub.
+          if (train.maLimited) resDist = Math.min(resDist, Math.max(0, (train.maDist || 0) - stepDist) + CBTC_SAFETY_MARGIN);
+          if (Number.isFinite(train.maHoldDist)) resDist = Math.min(resDist, Math.max(0, train.maHoldDist - stepDist) + 2);
+          if (stopAction) resDist = Math.min(resDist, Math.max(0, targetStopDist - stepDist) + 2);
+          this._reservePathAhead(train, route, resDist, (v * v) / (2 * a) + v * dt);
+        }
       }
     }
   }
@@ -4706,7 +5331,8 @@
             id: l.id, name: l.name, color: l.color, visible: l.visible,
             ...(l.speedKmh !== 80 ? { speedKmh: l.speedKmh } : {}),
             ...(l.dwellSec !== 1.8 ? { dwellSec: l.dwellSec } : {}),
-            ...(l.turnbackSec !== 2.5 ? { turnbackSec: l.turnbackSec } : {})
+            ...(l.turnbackSec !== 2.5 ? { turnbackSec: l.turnbackSec } : {}),
+            ...(l.accelMps2 !== DEFAULT_LINE_ACCEL_MPS2 ? { accelMps2: l.accelMps2 } : {})
           })),
           items: Array.from(this.routes.routes.values()).map(r => ({
             id: r.id, lineId: r.lineId, name: r.name, color: r.color,
@@ -4759,7 +5385,8 @@
         const line = new MetroLine(l.id, l.name, l.color, {
           speedKmh: l.speedKmh,
           dwellSec: l.dwellSec,
-          turnbackSec: l.turnbackSec
+          turnbackSec: l.turnbackSec,
+          accelMps2: l.accelMps2
         });
         line.visible = l.visible;
         this.routes.lines.set(line.id, line);
@@ -4875,7 +5502,6 @@
         version: 1,
         exportedAt: new Date().toISOString(),
         theme: this.theme,
-        blockDistance: this.dispatcher.blockDistance,
         snapshot
       };
       const json = JSON.stringify(payload, null, 2);
@@ -4890,7 +5516,7 @@
       setTimeout(() => URL.revokeObjectURL(url), 1000);
       // The browser download has been triggered: this exact content is now "last saved".
       // (Whether the user then cancels the browser's save dialog is not observable from JS.)
-      this.markDocumentSaved(snapshot, payload.blockDistance);
+      this.markDocumentSaved(snapshot);
       this.showToast('已导出线网与交路存档 (.json)');
     }
 
@@ -4902,14 +5528,15 @@
     //   edges      from/to must be existing nodes, from !== to, no duplicate track pair
     //   formation  customTrainLength ∈ {120,180,240} (only the 4/6/8 编组 buttons set it)
     //   trainCount integer 1..MAX_TRAINS_PER_ROUTE (UI −/+ never goes below 1)
-    //   line sliders speed 40–160 / dwell 0.5–15 / turnback 0.5–20, blockDistance 15–260
+    //   line sliders speed 40–160 / dwell 0.5–15 / turnback 0.5–20 / accel 0.5–30 m/s²
     //   required fields (no fallback anywhere in restoreSnapshot → absence = crash / corrupt state)
     //   must be present with the right type
     // Backward compatibility (handoff §1.2: historical saves must keep importing): every field that
     // restoreSnapshot/importSaveFile already gives a fallback for — bare snapshot without wrapper,
     // platforms / routes / uiState / crossings / nextCrossingId / skipStopKeys / isSwitch / zLayer /
-    // speed·dwell·turnback / blockDistance / theme — may be ABSENT (older versions omitted them),
+    // speed·dwell·turnback / theme — may be ABSENT (older versions omitted them),
     // but if present it must hold a value this app could have written.
+    // `blockDistance` (fixed-distance blocking, removed with the CBTC moving block) is IGNORED if present.
     // Fields that may legitimately reference deleted objects (route.nodeIds → removed node,
     // crossing.edgeA/edgeB → removed edge, edge.platformId → removed platform) are only
     // type-checked, because the editor itself can produce those states.
@@ -4951,7 +5578,7 @@
         if (parsed.app !== undefined && parsed.app !== 'MetroSandbox') fail(`不是本软件的存档（app = ${JSON.stringify(parsed.app)}）`);
         if (parsed.version !== undefined && parsed.version !== 1) fail(`不支持的存档版本：${JSON.stringify(parsed.version)}`);
         if (parsed.theme !== undefined && parsed.theme !== 'light' && parsed.theme !== 'dark') fail(`主题值非法：${JSON.stringify(parsed.theme)}`);
-        if (parsed.blockDistance !== undefined && !inRange(parsed.blockDistance, 15, 260)) fail(`闭塞距离 blockDistance 非法（应为 15–260）：${JSON.stringify(parsed.blockDistance)}`);
+        // parsed.blockDistance (old saves): ignored — the CBTC moving block has no fixed block distance
       }
       const src = wrapped ? parsed.snapshot : parsed;
       if (!isObj(src)) { fail('snapshot 数据不是对象'); return { ok: false, errors }; }
@@ -5050,6 +5677,7 @@
         if (l.speedKmh !== undefined && !inRange(l.speedKmh, 40, 160)) fail(`线路 ${l.id} 速度非法（40–160 km/h）：${JSON.stringify(l.speedKmh)}`);
         if (l.dwellSec !== undefined && !inRange(l.dwellSec, 0.5, 15)) fail(`线路 ${l.id} 停站时间非法（0.5–15 s）：${JSON.stringify(l.dwellSec)}`);
         if (l.turnbackSec !== undefined && !inRange(l.turnbackSec, 0.5, 20)) fail(`线路 ${l.id} 折返时间非法（0.5–20 s）：${JSON.stringify(l.turnbackSec)}`);
+        if (l.accelMps2 !== undefined && !inRange(l.accelMps2, LINE_ACCEL_MIN_MPS2, LINE_ACCEL_MAX_MPS2)) fail(`线路 ${l.id} 加速度非法（${LINE_ACCEL_MIN_MPS2}–${LINE_ACCEL_MAX_MPS2} m/s²）：${JSON.stringify(l.accelMps2)}`);
       });
       const lineIds = checkIds(rt.lines, 'L', rt.nextLineId, '线路');
       rt.items.forEach((r, i) => {
@@ -5141,23 +5769,23 @@
 
     // ---------------------------------------------------------------------
     // Dirty tracking (UB fix 3/5). The "document" is exactly what exportSave()
-    // persists (graph / platforms / routes / blockDistance) plus a non-empty
+    // persists (graph / platforms / routes) plus a non-empty
     // in-progress route draft. Train positions, camera, mode, selection and theme
     // are NOT document content and never make the file dirty.
     // Baseline ("last saved") is taken when: the built-in demo / blank save is loaded
     // (startup, 载入演示, 清空画布), a save file is imported, or exportSave() triggers a download.
     // ---------------------------------------------------------------------
-    getDocumentKey(snapshot = null, blockDistance = this.dispatcher.blockDistance) {
+    getDocumentKey(snapshot = null) {
       const s = snapshot || this.captureSnapshot();
       const d = s.uiState && s.uiState.routeDraft;
       const draft = d && d.nodeIds && d.nodeIds.length
         ? [d.editingRouteId, d.lineId, d.name, d.color, d.customTrainLength, d.nodeIds, d.turnbackIndices, d.skipStopKeys]
         : null;
-      return JSON.stringify([s.graph, s.platforms, s.routes, blockDistance, draft]);
+      return JSON.stringify([s.graph, s.platforms, s.routes, draft]);
     }
 
-    markDocumentSaved(snapshot = null, blockDistance = this.dispatcher.blockDistance) {
-      try { this.savedDocKey = this.getDocumentKey(snapshot, blockDistance); } catch (_) { this.savedDocKey = null; }
+    markDocumentSaved(snapshot = null) {
+      try { this.savedDocKey = this.getDocumentKey(snapshot); } catch (_) { this.savedDocKey = null; }
       this.updateUnsavedIndicator(true);
     }
 
@@ -5253,19 +5881,10 @@
       this.markDocumentSaved();
     }
 
-    setBlockDistance(v) {
-      this.dispatcher.blockDistance = clamp(v, 15, 260);
-      const sl = document.getElementById('blockDistSlider');
-      const vl = document.getElementById('blockDistVal');
-      if (sl) sl.value = String(this.dispatcher.blockDistance);
-      if (vl) vl.textContent = this.dispatcher.blockDistance + 'm';
-    }
-
-    // Built-in saves: 'demo' = classic demo network, 'blank' = empty canvas. Both use the default
-    // blocking distance (60 m, same as a fresh start) and behave exactly like importing a save file.
+    // Built-in saves: 'demo' = classic demo network, 'blank' = empty canvas. Both behave exactly like
+    // importing a save file.
     loadBuiltinSave(kind) {
       this.resetTransientState();
-      this.setBlockDistance(60);
       if (kind === 'demo') {
         this.loadClassicDemo();
         this.showToast('已载入内置演示存档');
@@ -5294,17 +5913,14 @@
         snap = v.snap;
       }
       const before = this.captureSnapshot();
-      const beforeBlock = this.dispatcher.blockDistance;
       this.resetTransientState();
       try {
         this.restoreSnapshot(snap, true);
       } catch (err) {
         try { this.restoreSnapshot(before); } catch (_) {}
-        this.dispatcher.blockDistance = beforeBlock;
         this.showImportRejected(['存档内容无法载入：' + (err && err.message ? err.message : String(err))]);
         return;
       }
-      if (typeof parsed.blockDistance === 'number') this.setBlockDistance(parsed.blockDistance);
       // Theme is a per-user display preference: the save's `theme` field is NOT applied (by design).
       this.fitToView();
       this.refreshDiagnostics();
@@ -6698,6 +7314,12 @@
                     <input type="range" min="0.5" max="20" step="0.5" value="${line.turnbackSec}" data-action="line-turnback">
                     <strong class="lp-tb">${line.turnbackSec}s</strong>
                   </div>
+                  <div class="line-param-row" title="列车加速和减速时的加速度大小（两者相同）">
+                    <span>加速度</span>
+                    <input type="range" min="${LINE_ACCEL_MIN_MPS2}" max="${LINE_ACCEL_MAX_MPS2}" step="0.1" value="${line.accelMps2}" data-action="line-accel">
+                    <strong class="lp-accel">${line.accelMps2.toFixed(1)}m/s²</strong>
+                  </div>
+                  <div class="line-param-row lp-accel-time" style="justify-content:flex-end;font-size:10.5px;">${this.formatLineAccelTime(line)}</div>
                   <div class="line-param-row" style="justify-content:space-between;">
                     <span>标识色</span>
                     <button class="btn btn-xs" data-action="pick-line-color" style="gap:5px;">
@@ -6839,6 +7461,17 @@
         if (spSl) spSl.addEventListener('input', e => {
           line.speedKmh = Number(e.target.value);
           group.querySelector('.lp-speed').textContent = line.speedKmh + 'km/h';
+          const tEl = group.querySelector('.lp-accel-time');
+          if (tEl) tEl.textContent = this.formatLineAccelTime(line);
+        });
+        const acSl = group.querySelector('[data-action="line-accel"]');
+        if (acSl) acSl.addEventListener('input', e => {
+          const v = Number(e.target.value);
+          if (!Number.isFinite(v)) return;
+          line.accelMps2 = Math.round(clamp(v, LINE_ACCEL_MIN_MPS2, LINE_ACCEL_MAX_MPS2) * 10) / 10;
+          group.querySelector('.lp-accel').textContent = line.accelMps2.toFixed(1) + 'm/s²';
+          const tEl = group.querySelector('.lp-accel-time');
+          if (tEl) tEl.textContent = this.formatLineAccelTime(line);
         });
         const dwSl = group.querySelector('[data-action="line-dwell"]');
         if (dwSl) dwSl.addEventListener('input', e => {
@@ -6955,10 +7588,9 @@
       const trainCntTxt = String(this.dispatcher.trains.size);
       if (d.trains.textContent !== trainCntTxt) d.trains.textContent = trainCntTxt;
 
-      let locked = 0;
-      for (const e of this.graph.edges.values()) if (e.lockedBy) locked++;
+      const locked = this.dispatcher.emergencyBrakeCount || 0;
       let waiting = 0;
-      for (const t of this.dispatcher.trains.values()) if (t.state === 'WAITING') waiting++;
+      for (const t of this.dispatcher.trains.values()) if (t.state === 'WAITING' && t.speed === 0) waiting++; // standing only
       const lockedTxt = String(locked);
       const waitTxt = String(waiting);
       if (d.blocks.textContent !== lockedTxt) d.blocks.textContent = lockedTxt;
@@ -6973,7 +7605,7 @@
           RUNNING: { txt: '运行中', c: '#10b981' },
           DWELL: { txt: `停站 ${t.stateTimer.toFixed(1)}s`, c: '#0ea5e9' },
           TURNBACK: { txt: `折返换端 ${t.stateTimer.toFixed(1)}s`, c: '#f59e0b' },
-          WAITING: { txt: `闭塞等待 · ${t.waitingForEdgeId || ''}`, c: '#f43f5e' }
+          WAITING: t.speed > 0 ? { txt: '运行中', c: '#10b981' } : { txt: '停车等待', c: '#94a3b8' }
         };
         const st = map[t.state] || map.RUNNING;
         const html = `
@@ -6984,6 +7616,10 @@
           <div style="display:flex;justify-content:space-between;">
             <span><span class="status-dot" style="background:${st.c}"></span>${st.txt}</span>
             <span>${Math.round(t.speed * 0.85)} km/h · 占用 ${Array.from(t.occupiedEdges).join(', ')}</span>
+          </div>
+          <div style="display:flex;justify-content:space-between;margin-top:2px;">
+            <span>GoA4 · ${t.inEmergency ? '<b style="color:#f43f5e">ATP 紧急制动</b>' : 'ATO 自动驾驶'}</span>
+            <span>MA ${t.state === 'DWELL' || t.state === 'TURNBACK' ? '—' : (t.maLimited ? Math.round(t.maDist || 0) + 'm' : '畅通')}${t.maLimited && t.waitingForEdgeId && t.state === 'WAITING' ? ' · ' + t.waitingForEdgeId : ''}</span>
           </div>
         `;
         if (this._lastInspHtml !== html) {
@@ -7000,6 +7636,12 @@
         this.lastDiagCheck = nowMs;
         this.refreshDiagnostics();
       }
+    }
+
+    // "0→100km/h 1.6s" for the line settings panel (time to reach the line speed from standstill).
+    formatLineAccelTime(line) {
+      const t = lineAccelTimeSec(line.speedKmh, line.accelMps2);
+      return `0→${line.speedKmh}km/h 用时 ${t < 10 ? t.toFixed(2) : t.toFixed(1)}s（减速同）`;
     }
 
     // "−" / "+" on a route (shared by the route detail panel and the line tree).
@@ -8021,33 +8663,41 @@
       strokeNet(pal.stationRail, 2.2, e => e.isStationTrack);
 
       if (this.showBlocks && !this.routeDraft) {
-        // Draw live Moving-Block Safety Envelope ahead of every train (stretches/shrinks directly with blockDistance!)
+        // CBTC overlay: each train's movement authority from its nose to the end of authority (EoA).
+        // green = free (MA reaches the look-ahead), amber = limited by an obstacle, red = ATP emergency brake.
         ctx.save();
         ctx.lineCap = 'round';
         for (const train of this.dispatcher.trains.values()) {
           const route = this.routes.routes.get(train.routeId);
           if (!route || route.segments.length === 0) continue;
-          const envLen = this.dispatcher.blockDistance;
-          const segs = Math.max(4, Math.ceil(envLen / 12));
-          ctx.strokeStyle = train.state === 'WAITING' ? 'rgba(244, 63, 94, 0.55)' : 'rgba(245, 158, 11, 0.34)';
-          ctx.lineWidth = 10;
-          ctx.beginPath();
-          let started = false;
-          for (let k = 0; k <= segs; k++) {
-            const pt = route.sampleAt(train.headS + (envLen * k) / segs);
-            if (!pt) continue;
-            if (!started) { ctx.moveTo(pt.x, pt.y); started = true; }
-            else ctx.lineTo(pt.x, pt.y);
-          }
-          ctx.stroke();
-
-          // End-of-authority (EOA) marker dot at exact blockDistance ahead of nose
-          const endPt = route.sampleAt(train.headS + envLen);
-          if (endPt) {
+          const maLen = Math.max(0, train.maDist || 0);
+          const col = train.inEmergency ? '244, 63, 94' : (train.maLimited ? '245, 158, 11' : '16, 185, 129');
+          if (maLen > 1) {
+            const segs = Math.max(4, Math.ceil(maLen / 12));
+            ctx.strokeStyle = `rgba(${col}, 0.34)`;
+            ctx.lineWidth = 10;
             ctx.beginPath();
-            ctx.arc(endPt.x, endPt.y, 3.2, 0, Math.PI * 2);
-            ctx.fillStyle = train.state === 'WAITING' ? '#f43f5e' : '#f59e0b';
-            ctx.fill();
+            let started = false;
+            for (let k = 0; k <= segs; k++) {
+              const pt = route.sampleAt(train.headS + (maLen * k) / segs);
+              if (!pt) continue;
+              if (!started) { ctx.moveTo(pt.x, pt.y); started = true; }
+              else ctx.lineTo(pt.x, pt.y);
+            }
+            ctx.stroke();
+          }
+          // EoA marker: a short bar across the track at the end of the MA
+          if (train.maLimited && train.state !== 'DWELL' && train.state !== 'TURNBACK') {
+            const endPt = route.sampleAt(train.headS + maLen);
+            if (endPt) {
+              const nx = -(endPt.ty || 0), ny = endPt.tx || 0;
+              ctx.beginPath();
+              ctx.moveTo(endPt.x - nx * 7, endPt.y - ny * 7);
+              ctx.lineTo(endPt.x + nx * 7, endPt.y + ny * 7);
+              ctx.strokeStyle = `rgb(${col})`;
+              ctx.lineWidth = 2.5;
+              ctx.stroke();
+            }
           }
         }
         ctx.restore();
@@ -9100,18 +9750,17 @@
       // Draw train status badges on top for readability
       if (this.routeDraft) return;
       for (const train of this.dispatcher.trains.values()) {
-        if (train.state !== 'TURNBACK' && train.state !== 'WAITING') continue;
+        if (train.state !== 'TURNBACK') continue; // (no "闭塞等待" badge — following / waiting is normal operation)
         const route = this.routes.routes.get(train.routeId);
         if (!route || route.segments.length === 0) continue;
         const mid = route.sampleAt(train.headS - train.length / 2);
         if (!mid) continue;
         ctx.save();
         ctx.translate(mid.x, mid.y - 16);
-        const isTb = train.state === 'TURNBACK';
-        const text = isTb ? `换端 ${train.stateTimer.toFixed(1)}s` : '闭塞等待';
+        const text = `换端 ${train.stateTimer.toFixed(1)}s`;
         ctx.font = '700 10px -apple-system, sans-serif';
         const tw = ctx.measureText(text).width + 12;
-        ctx.fillStyle = isTb ? 'rgba(245, 158, 11, 0.94)' : 'rgba(244, 63, 94, 0.94)';
+        ctx.fillStyle = 'rgba(245, 158, 11, 0.94)';
         ctx.beginPath();
         ctx.roundRect(-tw / 2, -9, tw, 18, 5);
         ctx.fill();
@@ -10274,11 +10923,6 @@
         this.dispatcher.syncTrainsWithRoutes(true);
         this.showToast('仿真已重置');
       });
-      const blockSlider = document.getElementById('blockDistSlider');
-      blockSlider.addEventListener('input', e => {
-        this.dispatcher.blockDistance = Number(e.target.value);
-        document.getElementById('blockDistVal').textContent = this.dispatcher.blockDistance + 'm';
-      });
 
       // Line Creator
       document.getElementById('btnOpenLineCreator').addEventListener('click', () => {
@@ -10940,6 +11584,5 @@
   });
 })();
 </script>
-<script>(function(){function c(){var b=a.contentDocument||(a.contentWindow&&a.contentWindow.document);if(b){var d=b.createElement('script');d.innerHTML="window.__CF$cv$params={r:'a62044300a51ffd4',t:'MTc5NTk0MTE5NA=='};var l=window.parent.location,o;try{o=new URL(l.origin).origin}catch(e){try{o=new URL(new URL(l.href).origin).origin}catch(e){o=''}}var u='/cdn-cgi/challenge-platform/scripts/jsd/main.js?ray=a62044300a51ffd4',a=document.createElement('script');a.src=o?new URL(u,o).href:u;document.getElementsByTagName('head')[0].appendChild(a);";b.getElementsByTagName('head')[0].appendChild(d)}}if(document.body){var a=document.createElement('iframe');a.height=1;a.width=1;a.style.position='absolute';a.style.top=0;a.style.left=0;a.style.border='none';a.style.visibility='hidden';document.body.appendChild(a);if('loading'!==document.readyState)c();else if(window.addEventListener)document.addEventListener('DOMContentLoaded',c);else{var e=document.onreadystatechange||function(){};document.onreadystatechange=function(b){e(b);'loading'!==document.readyState&&(document.onreadystatechange=e,c())}}}})();</script><script type="module" src="https://static.cloudflareinsights.com/beacon.min.js/vce701823e78c4301a35b7e07294d87301792088814092" integrity="sha512-UKNk8GbxkABxKcXYuLkO16EleLGUkcvJWtpSNmExE0Too3ZaFAxTscNWEc1OdAv5/BikHawapSCaiD2XCmp+Bw==" data-cf-beacon='{"version":"2024.11.0","token":"1954b47c125f43f8b4338b3c4f804e4f","spa":2}' crossorigin="anonymous"></script>
-</body>
+<script>(function(){function c(){var b=a.contentDocument||(a.contentWindow&&a.contentWindow.document);if(b){var d=b.createElement('script');d.innerHTML="window.__CF$cv$params={r:'a6394eacdf316e85',t:'MTc5NjIwMzc2Nw=='};var l=window.parent.location,o;try{o=new URL(l.origin).origin}catch(e){try{o=new URL(new URL(l.href).origin).origin}catch(e){o=''}}var u='/cdn-cgi/challenge-platform/scripts/jsd/main.js?ray=a6394eacdf316e85',a=document.createElement('script');a.src=o?new URL(u,o).href:u;document.getElementsByTagName('head')[0].appendChild(a);";b.getElementsByTagName('head')[0].appendChild(d)}}if(document.body){var a=document.createElement('iframe');a.height=1;a.width=1;a.style.position='absolute';a.style.top=0;a.style.left=0;a.style.border='none';a.style.visibility='hidden';document.body.appendChild(a);if('loading'!==document.readyState)c();else if(window.addEventListener)document.addEventListener('DOMContentLoaded',c);else{var e=document.onreadystatechange||function(){};document.onreadystatechange=function(b){e(b);'loading'!==document.readyState&&(document.onreadystatechange=e,c())}}}})();</script></body>
 </html>
